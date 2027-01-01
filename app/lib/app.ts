@@ -1,43 +1,55 @@
-import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, MenuItemConstructorOptions } from 'electron'
-import * as promiseIpc from 'electron-promise-ipc'
+import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, MenuItemConstructorOptions, WebContents } from 'electron'
+import promiseIpc from 'electron-promise-ipc'
 import * as remote from '@electron/remote/main'
-import { exec } from 'mz/child_process'
+import { spawnSync } from 'child_process'
+import { execFile } from 'mz/child_process'
 import * as path from 'path'
 import * as fs from 'fs'
 import { Subject, throttleTime } from 'rxjs'
 
-import { loadConfig } from './config'
+import { saveConfig } from './config'
 import { Window, WindowOptions } from './window'
 import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
-
-/* eslint-disable block-scoped-var */
-
-try {
-    var wnr = require('windows-native-registry') // eslint-disable-line @typescript-eslint/no-var-requires, no-var
-} catch (_) { }
+import { logMainError } from './errors'
 
 export class Application {
     private tray?: Tray
     private ptyManager = new PTYManager()
     private windows: Window[] = []
+    private cachedPlasmaVersion?: [number, number] | null
     private globalHotkey$ = new Subject<void>()
     private quitRequested = false
     userPluginsPath: string
 
-    constructor () {
+    // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types
+    constructor (private configStore: any) {
         remote.initialize()
-        this.useBuiltinGraphics()
         this.ptyManager.init(this)
 
-        ipcMain.on('app:config-change', (_event, config) => {
-            this.broadcast('host:config-change', config)
+        app.on('child-process-gone', (_event, details) => {
+            if (details.type === 'GPU' && details.reason !== 'clean-exit') {
+                logMainError('GPU process exited', JSON.stringify(details))
+            }
+        })
+
+        ipcMain.handle('app:save-config', async (event, config) => {
+            await saveConfig(config)
+            this.broadcastExcept('host:config-change', event.sender, config)
         })
 
         ipcMain.on('app:register-global-hotkey', (_event, specs) => {
             globalShortcut.unregisterAll()
+            if (!this.shouldRegisterGlobalHotkeys()) {
+                return
+            }
             for (const spec of specs) {
-                globalShortcut.register(spec, () => this.globalHotkey$.next())
+                // One invalid accelerator must not prevent the remaining hotkeys from registering
+                try {
+                    globalShortcut.register(spec, () => this.globalHotkey$.next())
+                } catch (error) {
+                    console.error(`Could not register the global hotkey ${spec}:`, error)
+                }
             }
         })
 
@@ -54,16 +66,23 @@ export class Application {
         })
 
         ;(promiseIpc as any).on('get-default-mac-shell', async () => {
-            return (await exec(`/usr/bin/dscl . -read /Users/${process.env.LOGNAME} UserShell`))[0].toString().split(' ')[1].trim()
+            try {
+                return (await execFile('/usr/bin/dscl', ['.', '-read', `/Users/${process.env.LOGNAME}`, 'UserShell']))[0].toString().split(' ')[1].trim()
+            } catch {
+                return '/bin/bash'
+            }
         })
 
-        const configData = loadConfig()
         if (process.platform === 'linux') {
             app.commandLine.appendSwitch('no-sandbox')
-            if (((configData.appearance || {}).opacity || 1) !== 1) {
+            if ((this.configStore.appearance?.opacity || 1) !== 1) {
                 app.commandLine.appendSwitch('enable-transparent-visuals')
                 app.disableHardwareAcceleration()
             }
+        }
+        if (this.configStore.hacks?.disableGPU) {
+            app.commandLine.appendSwitch('disable-gpu')
+            app.disableHardwareAcceleration()
         }
 
         this.userPluginsPath = path.join(
@@ -78,11 +97,15 @@ export class Application {
         app.commandLine.appendSwitch('disable-http-cache')
         app.commandLine.appendSwitch('max-active-webgl-contexts', '9000')
         app.commandLine.appendSwitch('lang', 'EN')
-        app.allowRendererProcessReuse = false
 
-        for (const flag of configData.flags || [['force_discrete_gpu', '0']]) {
+        // Leave adapter selection to the OS unless the user supplies a flag
+        for (const flag of this.configStore.electronFlags || []) {
             app.commandLine.appendSwitch(flag[0], flag[1])
         }
+
+        app.on('before-quit', () => {
+            this.quitRequested = true
+        })
 
         app.on('window-all-closed', () => {
             if (this.quitRequested || process.platform !== 'darwin') {
@@ -98,8 +121,11 @@ export class Application {
     }
 
     async newWindow (options?: WindowOptions): Promise<Window> {
-        const window = new Window(this, options)
+        const window = new Window(this, this.configStore, options)
         this.windows.push(window)
+        if (this.windows.length === 1) {
+            window.makeMain()
+        }
         window.visible$.subscribe(visible => {
             if (visible) {
                 this.disableTray()
@@ -109,6 +135,10 @@ export class Application {
         })
         window.closed$.subscribe(() => {
             this.windows = this.windows.filter(x => x !== window)
+            if (!this.windows.some(x => x.isMainWindow)) {
+                this.windows[0]?.makeMain()
+                this.windows[0]?.present()
+            }
         })
         if (process.platform === 'darwin') {
             this.setupMenu()
@@ -118,7 +148,14 @@ export class Application {
     }
 
     onGlobalHotkey (): void {
-        if (this.windows.some(x => x.isFocused() && x.isVisible())) {
+        let isPresent = this.windows.some(x => x.isFocused() && x.isVisible())
+        const isDockedOnTop = this.windows.some(x => x.isDockedOnTop())
+        if (isDockedOnTop) {
+            // if docked and on top, hide even if not focused right now
+            isPresent = this.windows.some(x => x.isVisible())
+        }
+
+        if (isPresent) {
             for (const window of this.windows) {
                 window.hide()
             }
@@ -141,6 +178,14 @@ export class Application {
         }
     }
 
+    broadcastExcept (event: string, except: WebContents, ...args: any[]): void {
+        for (const window of this.windows) {
+            if (window.webContents.id !== except.id) {
+                window.send(event, ...args)
+            }
+        }
+    }
+
     async send (event: string, ...args: any[]): Promise<void> {
         if (!this.hasWindows()) {
             await this.newWindow()
@@ -149,9 +194,10 @@ export class Application {
     }
 
     enableTray (): void {
-        if (this.tray || process.platform === 'linux') {
+        if (!!this.tray || process.platform === 'linux' || (this.configStore.hideTray ?? false) === true) {
             return
         }
+
         if (process.platform === 'darwin') {
             this.tray = new Tray(`${app.getAppPath()}/assets/tray-darwinTemplate.png`)
             this.tray.setPressedImage(`${app.getAppPath()}/assets/tray-darwinHighlightTemplate.png`)
@@ -178,32 +224,80 @@ export class Application {
             return
         }
         this.tray?.destroy()
-        this.tray = null
+        this.tray = undefined
     }
 
     hasWindows (): boolean {
         return !!this.windows.length
     }
 
-    focus (): void {
-        for (const window of this.windows) {
-            window.show()
+    private shouldRegisterGlobalHotkeys (): boolean {
+        const hotkeyMode = this.configStore.hacks?.globalHotkey
+        if (hotkeyMode != null) {
+            return !hotkeyMode
         }
+
+        if (process.platform !== 'linux' || !this.isWaylandSession() || !this.isPlasmaSession()) {
+            return true
+        }
+
+        const plasmaVersion = this.getPlasmaVersion()
+        return plasmaVersion ? this.compareVersions(plasmaVersion, [6, 6]) >= 0 : false
     }
 
-    handleSecondInstance (argv: string[], cwd: string): void {
-        this.presentAllWindows()
-        this.windows[this.windows.length - 1].passCliArguments(argv, cwd, true)
+    private isWaylandSession (): boolean {
+        return (process.env.XDG_SESSION_TYPE ?? '').toLowerCase() === 'wayland' || !!process.env.WAYLAND_DISPLAY
     }
 
-    private useBuiltinGraphics (): void {
-        if (process.platform === 'win32') {
-            const keyPath = 'SOFTWARE\\Microsoft\\DirectX\\UserGpuPreferences'
-            const valueName = app.getPath('exe')
-            if (!wnr.getRegistryValue(wnr.HK.CU, keyPath, valueName)) {
-                wnr.setRegistryValue(wnr.HK.CU, keyPath, valueName, wnr.REG.SZ, 'GpuPreference=1;')
+    private isPlasmaSession (): boolean {
+        const sessionInfo = [
+            process.env.XDG_CURRENT_DESKTOP,
+            process.env.DESKTOP_SESSION,
+            process.env.GDMSESSION,
+        ].join(':').toLowerCase()
+
+        return process.env.KDE_FULL_SESSION === 'true' || sessionInfo.includes('kde') || sessionInfo.includes('plasma')
+    }
+
+    private getPlasmaVersion (): [number, number] | null {
+        if (this.cachedPlasmaVersion !== undefined) {
+            return this.cachedPlasmaVersion
+        }
+        try {
+            const result = spawnSync('plasmashell', ['--version'], { encoding: 'utf8' })
+            const output = result.stdout + result.stderr
+            const match = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(output)
+            this.cachedPlasmaVersion = match ? [
+                parseInt(match[1], 10),
+                parseInt(match[2], 10),
+            ] : null
+        } catch {
+            this.cachedPlasmaVersion = null
+        }
+        return this.cachedPlasmaVersion ?? null
+    }
+
+    private compareVersions (a: [number, number], b: [number, number]): number {
+        for (let i = 0; i < 2; i++) {
+            if (a[i] !== b[i]) {
+                return a[i] - b[i]
             }
         }
+        return 0
+    }
+
+    focus (): void {
+        for (const window of this.windows) {
+            window.present()
+        }
+    }
+
+    async handleSecondInstance (argv: string[], cwd: string): Promise<void> {
+        if (!this.windows.length) {
+            await this.newWindow()
+        }
+        this.presentAllWindows()
+        this.windows[this.windows.length - 1].passCliArguments(argv, cwd, true)
     }
 
     private setupMenu () {
@@ -257,7 +351,6 @@ export class Application {
             {
                 label: 'View',
                 submenu: [
-                    { role: 'reload' },
                     { role: 'toggleDevTools' },
                     { type: 'separator' },
                     { role: 'togglefullscreen' },
@@ -284,6 +377,10 @@ export class Application {
                 ],
             },
         ]
+
+        if (process.env.TABBY_DEV) {
+            template[2].submenu!['unshift']({ role: 'reload' })
+        }
 
         Menu.setApplicationMenu(Menu.buildFromTemplate(template))
     }

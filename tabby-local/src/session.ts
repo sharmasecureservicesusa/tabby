@@ -1,84 +1,37 @@
-import * as psNode from 'ps-node'
 import * as fs from 'mz/fs'
 import { Injector } from '@angular/core'
-import { HostAppService, ConfigService, WIN_BUILD_CONPTY_SUPPORTED, isWindowsBuild, Platform, BootstrapData, BOOTSTRAP_DATA, LogService } from 'tabby-core'
+import { HostAppService, ConfigService, WIN_BUILD_BUNDLED_CONPTY_SUPPORTED, isWindowsBuild, Platform, BootstrapData, BOOTSTRAP_DATA, LogService } from 'tabby-core'
 import { BaseSession } from 'tabby-terminal'
-import { ipcRenderer } from 'electron'
-import { getWorkingDirectoryFromPID } from 'native-process-working-directory'
-import { SessionOptions, ChildProcess } from './api'
+import { SessionOptions, ChildProcess, PTYInterface, PTYProxy } from './api'
+import { getEnvironment, substituteEnv } from './environment'
+import { resolveGuestCWD } from './wslPath'
+import { isDirectory, isDirectorySync } from './util'
 
-/* eslint-disable block-scoped-var */
-
-try {
-    var macOSNativeProcessList = require('macos-native-processlist')  // eslint-disable-line @typescript-eslint/no-var-requires, no-var
-} catch { }
-
-try {
-    var windowsProcessTree = require('windows-process-tree')  // eslint-disable-line @typescript-eslint/no-var-requires, no-var
-} catch { }
+function usableCWD (path?: string|null): string|undefined {
+    if (!path) {
+        return undefined
+    }
+    if (!isDirectorySync(path)) {
+        console.warn('Ignoring invalid CWD:', path)
+        return undefined
+    }
+    return path
+}
 
 const windowsDirectoryRegex = /([a-zA-Z]:[^\:\[\]\?\"\<\>\|]+)/mi
 
-// eslint-disable-next-line @typescript-eslint/no-extraneous-class
-export class PTYProxy {
-    private id: string
-    private subscriptions: Map<string, any> = new Map()
-
-    static spawn (...options: any[]): PTYProxy {
-        return new PTYProxy(null, ...options)
-    }
-
-    static restore (id: string): PTYProxy|null {
-        if (ipcRenderer.sendSync('pty:exists', id)) {
-            return new PTYProxy(id)
-        }
-        return null
-    }
-
-    private constructor (id: string|null, ...options: any[]) {
-        if (id) {
-            this.id = id
-        } else {
-            this.id = ipcRenderer.sendSync('pty:spawn', ...options)
+function mergeEnv (...envs) {
+    const result = {}
+    const keyMap = {}
+    for (const env of envs) {
+        for (const [key, value] of Object.entries(env)) {
+            // const lookup = process.platform === 'win32' ? key.toLowerCase() : key
+            const lookup = key.toLowerCase()
+            keyMap[lookup] ??= key
+            result[keyMap[lookup]] = value
         }
     }
-
-    getPTYID (): string {
-        return this.id
-    }
-
-    getPID (): number {
-        return ipcRenderer.sendSync('pty:get-pid', this.id)
-    }
-
-    subscribe (event: string, handler: (..._: any[]) => void): void {
-        const key = `pty:${this.id}:${event}`
-        const newHandler = (_event, ...args) => handler(...args)
-        this.subscriptions.set(key, newHandler)
-        ipcRenderer.on(key, newHandler)
-    }
-
-    ackData (length: number): void {
-        ipcRenderer.send('pty:ack-data', this.id, length)
-    }
-
-    unsubscribeAll (): void {
-        for (const k of this.subscriptions.keys()) {
-            ipcRenderer.off(k, this.subscriptions.get(k))
-        }
-    }
-
-    resize (columns: number, rows: number): void {
-        ipcRenderer.send('pty:resize', this.id, columns, rows)
-    }
-
-    write (data: Buffer): void {
-        ipcRenderer.send('pty:write', this.id, data)
-    }
-
-    kill (signal?: string): void {
-        ipcRenderer.send('pty:kill', this.id, signal)
-    }
+    return result
 }
 
 /** @hidden */
@@ -91,39 +44,44 @@ export class Session extends BaseSession {
     private config: ConfigService
     private hostApp: HostAppService
     private bootstrapData: BootstrapData
+    private ptyInterface: PTYInterface
 
-    constructor (injector: Injector) {
+    constructor (
+        injector: Injector,
+    ) {
         super(injector.get(LogService).create('local'))
         this.config = injector.get(ConfigService)
         this.hostApp = injector.get(HostAppService)
+        this.ptyInterface = injector.get(PTYInterface)
         this.bootstrapData = injector.get(BOOTSTRAP_DATA)
     }
 
-    start (options: SessionOptions): void {
+    async start (options: SessionOptions): Promise<void> {
         let pty: PTYProxy|null = null
 
         if (options.restoreFromPTYID) {
-            pty = PTYProxy.restore(options.restoreFromPTYID)
-            options.restoreFromPTYID = undefined
+            pty = await this.ptyInterface.restore(options.restoreFromPTYID)
+            options.restoreFromPTYID = null
         }
 
         if (!pty) {
-            const env = {
-                ...process.env,
-                TERM: 'xterm-256color',
-                TERM_PROGRAM: 'Tabby',
-                ...options.env,
-                ...this.config.store.terminal.environment || {},
-            }
+            const baseEnv = getEnvironment(
+                this.hostApp.platform === Platform.Windows && this.config.store.terminal.windowsRefreshEnvironment,
+            )
+
+            let env = mergeEnv(
+                baseEnv,
+                {
+                    COLORTERM: 'truecolor',
+                    TERM: 'xterm-256color',
+                    TERM_PROGRAM: 'Tabby',
+                },
+                substituteEnv(options.env),
+                this.config.store.terminal.environment || {},
+            )
 
             if (this.hostApp.platform === Platform.Windows && this.config.store.terminal.setComSpec) {
-                for (const k of Object.keys(env)) {
-                    if (k.toUpperCase() === 'COMSPEC') {
-                        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
-                        delete env[k]
-                    }
-                }
-                env.COMSPEC = this.bootstrapData.executable
+                env = mergeEnv(env, { COMSPEC: this.bootstrapData.executable })
             }
 
             delete env['']
@@ -140,41 +98,53 @@ export class Session extends BaseSession {
                 })
             }
 
-            // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-            let cwd = options.cwd || process.env.HOME
+            // resolveGuestCWD maps a POSIX cwd reported by a guest shell (WSL) onto its
+            // Windows-visible path before we validate it.
+            const explicitCWD = usableCWD(resolveGuestCWD(options.cwd, options.fsBase))
 
-            if (!fs.existsSync(cwd)) {
-                console.warn('Ignoring non-existent CWD:', cwd)
-                cwd = undefined
-            }
+            // A shell that knows how to start in its own home directory (WSL's `--cd ~`) only gets
+            // to do so when we have no working directory for it - those args outrank the cwd below.
+            const args = explicitCWD ? options.args : [...options.args, ...options.homeDirArgs]
 
-            pty = PTYProxy.spawn(options.command, options.args ?? [], {
+            const cwd = explicitCWD ?? usableCWD(process.env.HOME)
+
+            const ptyOptions = {
                 name: 'xterm-256color',
                 cols: options.width ?? 80,
                 rows: options.height ?? 30,
                 encoding: null,
                 cwd,
                 env: env,
-                // `1` instead of `true` forces ConPTY even if unstable
-                useConpty: isWindowsBuild(WIN_BUILD_CONPTY_SUPPORTED) && this.config.store.terminal.useConPTY ? 1 : false,
-            })
+                // node-pty's bundled ConPTY passes VT mouse tracking through to fullscreen TUIs,
+                // which the one built into Windows swallows. It needs Windows 10 2004+.
+                useConptyDll: this.config.store.terminal.useConPTY && isWindowsBuild(WIN_BUILD_BUNDLED_CONPTY_SUPPORTED),
+            }
+
+            try {
+                try {
+                    pty = await this.ptyInterface.spawn(options.command, args, ptyOptions)
+                } catch (error) {
+                    if (!ptyOptions.useConptyDll) {
+                        throw error
+                    }
+                    // A missing or blocked conpty.dll must not cost the user their terminal
+                    this.logger.warn('Bundled ConPTY failed, retrying with the built-in one:', error)
+                    pty = await this.ptyInterface.spawn(options.command, args, { ...ptyOptions, useConptyDll: false })
+                }
+            } catch (error) {
+                this.logger.error('Could not spawn the shell:', error)
+                this.emitOutput(Buffer.from(`\r\nCould not start ${options.command}:\r\n${error.message}\r\n`))
+                return
+            }
 
             this.guessedCWD = cwd ?? null
         }
 
         this.pty = pty
 
-        this.truePID = this.pty.getPID()
-
-        setTimeout(async () => {
-            // Retrieve any possible single children now that shell has fully started
-            let processes = await this.getChildProcesses()
-            while (processes.length === 1) {
-                this.truePID = processes[0].pid
-                processes = await this.getChildProcesses()
-            }
+        pty.getTruePID().then(async () => {
             this.initialCWD = await this.getWorkingDirectory()
-        }, 2000)
+        })
 
         this.open = true
 
@@ -204,13 +174,13 @@ export class Session extends BaseSession {
             }
         })
 
-        this.pauseAfterExit = options.pauseAfterExit ?? false
+        this.pauseAfterExit = options.pauseAfterExit
 
         this.destroyed$.subscribe(() => this.pty!.unsubscribeAll())
     }
 
-    getPTYID (): string|null {
-        return this.pty?.getPTYID() ?? null
+    getID (): string|null {
+        return this.pty?.getID() ?? null
     }
 
     resize (columns: number, rows: number): void {
@@ -231,37 +201,7 @@ export class Session extends BaseSession {
     }
 
     async getChildProcesses (): Promise<ChildProcess[]> {
-        if (!this.truePID) {
-            return []
-        }
-        if (this.hostApp.platform === Platform.macOS) {
-            const processes = await macOSNativeProcessList.getProcessList()
-            return processes.filter(x => x.ppid === this.truePID).map(p => ({
-                pid: p.pid,
-                ppid: p.ppid,
-                command: p.name,
-            }))
-        }
-        if (this.hostApp.platform === Platform.Windows) {
-            return new Promise<ChildProcess[]>(resolve => {
-                windowsProcessTree.getProcessTree(this.truePID, tree => {
-                    resolve(tree ? tree.children.map(child => ({
-                        pid: child.pid,
-                        ppid: tree.pid,
-                        command: child.name,
-                    })) : [])
-                })
-            })
-        }
-        return new Promise<ChildProcess[]>((resolve, reject) => {
-            psNode.lookup({ ppid: this.truePID }, (err, processes) => {
-                if (err) {
-                    reject(err)
-                    return
-                }
-                resolve(processes as ChildProcess[])
-            })
-        })
+        return this.pty?.getChildProcesses() ?? []
     }
 
     async gracefullyKillProcess (): Promise<void> {
@@ -270,36 +210,31 @@ export class Session extends BaseSession {
         } else {
             await new Promise<void>((resolve) => {
                 this.kill('SIGTERM')
-                setImmediate(() => {
+                setTimeout(async () => {
                     try {
-                        process.kill(this.pty!.getPID(), 0)
+                        process.kill(await this.pty!.getPID(), 0)
                         // still alive
-                        setTimeout(() => {
-                            this.kill('SIGKILL')
-                            resolve()
-                        }, 1000)
+                        this.kill('SIGKILL')
+                        resolve()
                     } catch {
                         resolve()
                     }
-                })
+                }, 500)
             })
         }
     }
 
     supportsWorkingDirectory (): boolean {
-        return !!(this.truePID ?? this.reportedCWD ?? this.guessedCWD)
+        return !!(this.initialCWD ?? this.reportedCWD ?? this.guessedCWD)
     }
 
     async getWorkingDirectory (): Promise<string|null> {
         if (this.reportedCWD) {
             return this.reportedCWD
         }
-        if (!this.truePID) {
-            return null
-        }
         let cwd: string|null = null
         try {
-            cwd = getWorkingDirectoryFromPID(this.truePID)
+            cwd = await this.pty?.getWorkingDirectory() ?? null
         } catch (exc) {
             console.info('Could not read working directory:', exc)
         }
@@ -316,18 +251,23 @@ export class Session extends BaseSession {
         // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
         cwd = cwd || this.guessedCWD
 
-        try {
-            await fs.access(cwd)
-        } catch {
+        if (!await isDirectory(cwd)) {
             return null
         }
         return cwd
     }
 
-    private guessWindowsCWD (data: string) {
+    private async guessWindowsCWD (data: string): Promise<void> {
         const match = windowsDirectoryRegex.exec(data)
-        if (match) {
-            this.guessedCWD = match[0]
+        if (!match) {
+            return
+        }
+        // The regex also matches file paths (e.g. an echoed command line
+        // containing `D:\tools\7z.exe`), which are useless as a CWD and
+        // break process spawning once inherited by another tab.
+        const guess = match[0].trim()
+        if (await isDirectory(guess)) {
+            this.guessedCWD = guess
         }
     }
 }

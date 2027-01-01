@@ -1,19 +1,21 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
-import { Component } from '@angular/core'
+import { Component, HostBinding } from '@angular/core'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { BaseComponent, ConfigService, PromptModalComponent, HostAppService, PlatformService, NotificationsService } from 'tabby-core'
+import { BaseComponent, ConfigService, PromptModalComponent, HostAppService, PlatformService, NotificationsService, TranslateService } from 'tabby-core'
 import { Config, ConfigSyncService } from '../services/configSync.service'
 
 
 /** @hidden */
 @Component({
     selector: 'config-sync-settings-tab',
-    template: require('./configSyncSettingsTab.component.pug'),
+    templateUrl: './configSyncSettingsTab.component.pug',
 })
 export class ConfigSyncSettingsTabComponent extends BaseComponent {
     connectionSuccessful: boolean|null = null
     connectionError: Error|null = null
     configs: Config[]|null = null
+
+    @HostBinding('class.content-box') true
 
     constructor (
         public config: ConfigService,
@@ -22,6 +24,7 @@ export class ConfigSyncSettingsTabComponent extends BaseComponent {
         private hostApp: HostAppService,
         private ngbModal: NgbModal,
         private notifications: NotificationsService,
+        private translate: TranslateService,
     ) {
         super()
     }
@@ -52,11 +55,11 @@ export class ConfigSyncSettingsTabComponent extends BaseComponent {
     }
 
     async uploadAsNew () {
-        let name = `New config on ${this.hostApp.platform}`
+        let name = this.translate.instant('New config on {platform}', this.hostApp)
         const modal = this.ngbModal.open(PromptModalComponent)
-        modal.componentInstance.prompt = 'Name for the new config'
+        modal.componentInstance.prompt = this.translate.instant('Name for the new config')
         modal.componentInstance.value = name
-        name = (await modal.result)?.value
+        name = (await modal.result.catch(() => null))?.value
         if (!name) {
             return
         }
@@ -70,8 +73,11 @@ export class ConfigSyncSettingsTabComponent extends BaseComponent {
         if (this.config.store.configSync.configID !== cfg.id) {
             if ((await this.platform.showMessageBox({
                 type: 'warning',
-                message: 'Overwrite the config on the remote side and start syncing?',
-                buttons: ['Overwrite remote and sync', 'Cancel'],
+                message: this.translate.instant('Overwrite the config on the remote side and start syncing?'),
+                buttons: [
+                    this.translate.instant('Overwrite remote and sync'),
+                    this.translate.instant('Cancel'),
+                ],
                 defaultId: 1,
                 cancelId: 1,
             })).response === 1) {
@@ -81,14 +87,17 @@ export class ConfigSyncSettingsTabComponent extends BaseComponent {
         this.configSync.setConfig(cfg)
         await this.configSync.upload()
         this.loadConfigs()
-        this.notifications.info('Config uploaded')
+        this.notifications.info(this.translate.instant('Config uploaded'))
     }
 
     async downloadAndSync (cfg: Config) {
         if ((await this.platform.showMessageBox({
             type: 'warning',
-            message: 'Overwrite the local config and start syncing?',
-            buttons: ['Overwrite local and sync', 'Cancel'],
+            message: this.translate.instant('Overwrite the local config and start syncing?'),
+            buttons: [
+                this.translate.instant('Overwrite local and sync'),
+                this.translate.instant('Cancel'),
+            ],
             defaultId: 1,
             cancelId: 1,
         })).response === 1) {
@@ -96,7 +105,25 @@ export class ConfigSyncSettingsTabComponent extends BaseComponent {
         }
         this.configSync.setConfig(cfg)
         await this.configSync.download()
-        this.notifications.info('Config downloaded')
+        this.notifications.info(this.translate.instant('Config downloaded'))
+    }
+
+    async delete (cfg: Config) {
+        if ((await this.platform.showMessageBox({
+            type: 'warning',
+            message: this.translate.instant('Delete the config on the remote side?'),
+            buttons: [
+                this.translate.instant('Delete'),
+                this.translate.instant('Cancel'),
+            ],
+            defaultId: 1,
+            cancelId: 1,
+        })).response === 1) {
+            return
+        }
+        await this.configSync.delete(cfg)
+        this.loadConfigs()
+        this.notifications.info(this.translate.instant('Config deleted'))
     }
 
     hasMatchingRemoteConfig () {
@@ -106,4 +133,17 @@ export class ConfigSyncSettingsTabComponent extends BaseComponent {
     isActiveConfig (c: Config) {
         return c.id === this.config.store.configSync.configID
     }
+
+    openSyncHost () {
+        if (this.config.store.configSync.host === 'https://api.tabby.sh') {
+            this.platform.openExternal('https://app.tabby.sh')
+        } else {
+            this.platform.openExternal(this.config.store.configSync.host)
+        }
+    }
+
+    openTabbyWebInfo () {
+        this.platform.openExternal('https://github.com/Eugeny/tabby-web')
+    }
+
 }

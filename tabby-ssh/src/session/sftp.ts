@@ -1,13 +1,14 @@
-import * as C from 'constants'
-// eslint-disable-next-line @typescript-eslint/no-duplicate-imports, no-duplicate-imports
+/* eslint-disable @typescript-eslint/no-unused-vars */
 import { Subject, Observable } from 'rxjs'
 import { posix as posixPath } from 'path'
-import { Injector, NgZone } from '@angular/core'
-import { FileDownload, FileUpload, Logger, LogService, wrapPromise } from 'tabby-core'
-import { SFTPWrapper } from 'ssh2'
-import { promisify } from 'util'
+import * as crypto from 'crypto'
+import { Injector } from '@angular/core'
+import { FileDownload, FileUpload, Logger, LogService } from 'tabby-core'
+import * as russh from 'russh'
+import { publishUpload } from './sftpPublish'
 
-import type { FileEntry, Stats } from 'ssh2-streams'
+// SSH_FXF_EXCL in SFTP v3. russh accepts this flag but does not export it.
+const OPEN_EXCLUSIVE = 0x20
 
 export interface SFTPFile {
     name: string
@@ -23,63 +24,38 @@ export class SFTPFileHandle {
     position = 0
 
     constructor (
-        private sftp: SFTPWrapper,
-        private handle: Buffer,
-        private zone: NgZone,
+        private inner: russh.SFTPFile|null,
     ) { }
 
-    read (): Promise<Buffer> {
-        const buffer = Buffer.alloc(256 * 1024)
-        return wrapPromise(this.zone, new Promise((resolve, reject) => {
-            while (true) {
-                const wait = this.sftp.read(this.handle, buffer, 0, buffer.length, this.position, (err, read) => {
-                    if (err) {
-                        reject(err)
-                        return
-                    }
-                    this.position += read
-                    resolve(buffer.slice(0, read))
-                })
-                if (!wait) {
-                    break
-                }
-            }
-        }))
+    async read (): Promise<Uint8Array> {
+        if (!this.inner) {
+            return Promise.resolve(new Uint8Array(0))
+        }
+        return this.inner.read(256 * 1024)
     }
 
-    write (chunk: Buffer): Promise<void> {
-        return wrapPromise(this.zone, new Promise<void>((resolve, reject) => {
-            while (true) {
-                const wait = this.sftp.write(this.handle, chunk, 0, chunk.length, this.position, err => {
-                    if (err) {
-                        reject(err)
-                        return
-                    }
-                    this.position += chunk.length
-                    resolve()
-                })
-                if (!wait) {
-                    break
-                }
-            }
-        }))
+    async write (chunk: Uint8Array): Promise<void> {
+        if (!this.inner) {
+            throw new Error('File handle is closed')
+        }
+        await this.inner.writeAll(chunk)
     }
 
-    close (): Promise<void> {
-        return wrapPromise(this.zone, promisify(this.sftp.close.bind(this.sftp))(this.handle))
+    async close (): Promise<void> {
+        await this.inner?.shutdown()
+        this.inner = null
     }
 }
 
 export class SFTPSession {
     get closed$ (): Observable<void> { return this.closed }
     private closed = new Subject<void>()
-    private zone: NgZone
     private logger: Logger
+    private uploads = new Map<string, Promise<void>>()
 
-    constructor (private sftp: SFTPWrapper, injector: Injector) {
-        this.zone = injector.get(NgZone)
+    constructor (private sftp: russh.SFTP, injector: Injector) {
         this.logger = injector.get(LogService).create('sftp')
-        sftp.on('close', () => {
+        sftp.closed$.subscribe(() => {
             this.closed.next()
             this.closed.complete()
         })
@@ -87,73 +63,108 @@ export class SFTPSession {
 
     async readdir (p: string): Promise<SFTPFile[]> {
         this.logger.debug('readdir', p)
-        const entries = await wrapPromise(this.zone, promisify<FileEntry[]>(f => this.sftp.readdir(p, f))())
+        const entries = await this.sftp.readDirectory(p)
         return entries.map(entry => this._makeFile(
-            posixPath.join(p, entry.filename), entry,
+            posixPath.join(p, entry.name), entry,
         ))
     }
 
     readlink (p: string): Promise<string> {
         this.logger.debug('readlink', p)
-        return wrapPromise(this.zone, promisify<string>(f => this.sftp.readlink(p, f))())
+        return this.sftp.readlink(p)
     }
 
     async stat (p: string): Promise<SFTPFile> {
         this.logger.debug('stat', p)
-        const stats = await wrapPromise(this.zone, promisify<Stats>(f => this.sftp.stat(p, f))())
+        const stats = await this.sftp.stat(p)
         return {
             name: posixPath.basename(p),
             fullPath: p,
-            isDirectory: stats.isDirectory(),
-            isSymlink: stats.isSymbolicLink(),
-            mode: stats.mode,
+            isDirectory: stats.type === russh.SFTPFileType.Directory,
+            isSymlink: stats.type === russh.SFTPFileType.Symlink,
+            mode: stats.permissions ?? 0,
             size: stats.size,
-            modified: new Date(stats.mtime * 1000),
+            modified: new Date((stats.mtime ?? 0) * 1000),
         }
     }
 
-    async open (p: string, mode: string): Promise<SFTPFileHandle> {
-        this.logger.debug('open', p)
-        const handle = await wrapPromise(this.zone, promisify<Buffer>(f => this.sftp.open(p, mode, f))())
-        return new SFTPFileHandle(this.sftp, handle, this.zone)
+    async open (p: string, mode: number): Promise<SFTPFileHandle> {
+        this.logger.debug('open', p, mode)
+        const handle = await this.sftp.open(p, mode)
+        return new SFTPFileHandle(handle)
     }
 
     async rmdir (p: string): Promise<void> {
-        this.logger.debug('rmdir', p)
-        await promisify((f: any) => this.sftp.rmdir(p, f))()
+        await this.sftp.removeDirectory(p)
+    }
+
+    async mkdir (p: string): Promise<void> {
+        await this.sftp.createDirectory(p)
     }
 
     async rename (oldPath: string, newPath: string): Promise<void> {
         this.logger.debug('rename', oldPath, newPath)
-        await promisify((f: any) => this.sftp.rename(oldPath, newPath, f))()
+        await this.sftp.rename(oldPath, newPath)
     }
 
     async unlink (p: string): Promise<void> {
-        this.logger.debug('unlink', p)
-        await promisify((f: any) => this.sftp.unlink(p, f))()
+        await this.sftp.removeFile(p)
+    }
+
+    async chmod (p: string, mode: string|number): Promise<void> {
+        this.logger.debug('chmod', p, mode)
+        await this.sftp.chmod(p, mode)
     }
 
     async upload (path: string, transfer: FileUpload): Promise<void> {
-        this.logger.info('Uploading into', path)
-        const tempPath = path + '.tabby-upload'
+        // Uploads to the same path run one after another, so that the last one started wins
+        const key = posixPath.normalize(path)
+        const previous = this.uploads.get(key) ?? Promise.resolve()
+        const current = previous.catch(() => null).then(() => this.uploadNow(path, transfer))
+        this.uploads.set(key, current)
         try {
-            const handle = await this.open(tempPath, 'w')
+            await current
+        } finally {
+            if (this.uploads.get(key) === current) {
+                this.uploads.delete(key)
+            }
+        }
+    }
+
+    private async uploadNow (path: string, transfer: FileUpload): Promise<void> {
+        this.logger.info('Uploading into', path)
+        const directory = posixPath.dirname(path)
+        const suffix = crypto.randomBytes(16).toString('hex')
+        const tempPath = posixPath.join(directory, `.tabby-upload-${suffix}`)
+        const backupPath = posixPath.join(directory, `.tabby-backup-${suffix}`)
+        let handle: SFTPFileHandle | undefined = undefined
+        let publishing = false
+        try {
+            handle = await this.open(tempPath, russh.OPEN_WRITE | russh.OPEN_CREATE | OPEN_EXCLUSIVE)
             while (true) {
                 const chunk = await transfer.read()
+                if (transfer.isCancelled()) {
+                    throw new Error('Upload cancelled')
+                }
                 if (!chunk.length) {
                     break
                 }
                 await handle.write(chunk)
             }
-            handle.close()
-            try {
-                await this.unlink(path)
-            } catch { }
-            await this.rename(tempPath, path)
+            await handle.close()
+            if (transfer.isCancelled()) {
+                throw new Error('Upload cancelled')
+            }
+            publishing = true
+            await publishUpload(this, tempPath, path, backupPath, (...args) => this.logger.warn(...args))
             transfer.close()
         } catch (e) {
+            if (handle && !publishing) {
+                await handle.close().catch(() => null)
+                await this.unlink(tempPath).catch(() => null)
+            }
+            transfer.setStatus(e instanceof Error ? e.message : String(e))
             transfer.cancel()
-            this.unlink(tempPath)
             throw e
         }
     }
@@ -161,7 +172,7 @@ export class SFTPSession {
     async download (path: string, transfer: FileDownload): Promise<void> {
         this.logger.info('Downloading', path)
         try {
-            const handle = await this.open(path, 'r')
+            const handle = await this.open(path, russh.OPEN_READ)
             while (true) {
                 const chunk = await handle.read()
                 if (!chunk.length) {
@@ -172,20 +183,21 @@ export class SFTPSession {
             transfer.close()
             handle.close()
         } catch (e) {
+            transfer.setStatus(e instanceof Error ? e.message : String(e))
             transfer.cancel()
             throw e
         }
     }
 
-    private _makeFile (p: string, entry: FileEntry): SFTPFile {
+    private _makeFile (p: string, entry: russh.SFTPDirectoryEntry): SFTPFile {
         return {
             fullPath: p,
             name: posixPath.basename(p),
-            isDirectory: (entry.attrs.mode & C.S_IFDIR) === C.S_IFDIR,
-            isSymlink: (entry.attrs.mode & C.S_IFLNK) === C.S_IFLNK,
-            mode: entry.attrs.mode,
-            size: entry.attrs.size,
-            modified: new Date(entry.attrs.mtime * 1000),
+            isDirectory: entry.metadata.type === russh.SFTPFileType.Directory,
+            isSymlink: entry.metadata.type === russh.SFTPFileType.Symlink,
+            mode: entry.metadata.permissions ?? 0,
+            size: entry.metadata.size,
+            modified: new Date((entry.metadata.mtime ?? 0) * 1000),
         }
     }
 }

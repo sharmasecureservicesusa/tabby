@@ -15,6 +15,7 @@ export class ElectronHostWindow extends HostWindowService {
     get isFullscreen (): boolean { return this._isFullscreen }
 
     private _isFullscreen = false
+    private _isMaximized = false
 
     constructor (
         zone: NgZone,
@@ -43,6 +44,20 @@ export class ElectronHostWindow extends HostWindowService {
         electron.ipcRenderer.on('host:window-focused', () => zone.run(() => {
             this.windowFocused.next()
         }))
+
+        electron.ipcRenderer.on('host:became-main-window', () => zone.run(() => {
+            this.bootstrapData.isMainWindow = true
+        }))
+
+        electron.ipcRenderer.on('host:window-maximized', () => zone.run(() => {
+            this._isMaximized = true
+        }))
+
+        electron.ipcRenderer.on('host:window-unmaximized', () => zone.run(() => {
+            this._isMaximized = false
+        }))
+
+        this._isMaximized = this.getWindow().isMaximized()
     }
 
     getWindow (): BrowserWindow {
@@ -70,7 +85,7 @@ export class ElectronHostWindow extends HostWindowService {
     }
 
     isMaximized (): boolean {
-        return this.getWindow().isMaximized()
+        return this._isMaximized
     }
 
     toggleMaximize (): void {
@@ -97,7 +112,23 @@ export class ElectronHostWindow extends HostWindowService {
         this.getWindow().setTouchBar(touchBar)
     }
 
+    setTrafficLightPosition (x: number, y: number): void {
+        this.electron.ipcRenderer.send('window-set-traffic-light-position', x, y)
+    }
+
+    setOpacity (opacity: number): void {
+        this.electron.ipcRenderer.send('window-set-opacity', opacity)
+    }
+
+    setProgressBar (value: number): void {
+        this.electron.ipcRenderer.send('window-set-progress-bar', value)
+    }
+
     bringToFront (): void {
         this.electron.ipcRenderer.send('window-bring-to-front')
+    }
+
+    flashFrame (): void {
+        this.electron.ipcRenderer.send('window-flash-frame')
     }
 }

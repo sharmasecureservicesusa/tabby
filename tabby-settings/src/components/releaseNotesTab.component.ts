@@ -1,8 +1,9 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
-import axios from 'axios'
-import marked from 'marked'
-import { Component } from '@angular/core'
-import { BaseTabComponent } from 'tabby-core'
+import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
+import { marked } from '../../node_modules/marked/lib/marked.esm.js'
+import { Component, Injector, SecurityContext } from '@angular/core'
+import { DomSanitizer } from '@angular/platform-browser'
+import { BaseTabComponent, TranslateService } from 'tabby-core'
 
 export interface Release {
     name: string
@@ -14,28 +15,29 @@ export interface Release {
 /** @hidden */
 @Component({
     selector: 'release-notes-tab',
-    template: require('./releaseNotesTab.component.pug'),
-    styles: [require('./releaseNotesTab.component.scss')],
+    templateUrl: './releaseNotesTab.component.pug',
+    styleUrls: ['./releaseNotesTab.component.scss'],
 })
 export class ReleaseNotesComponent extends BaseTabComponent {
     releases: Release[] = []
     lastPage = 1
 
-    constructor () {
-        super()
-        this.setTitle('Release notes')
+    constructor (translate: TranslateService, injector: Injector, private domSanitizer: DomSanitizer) {
+        super(injector)
+        this.setTitle(translate.instant(_('Release notes')))
         this.loadReleases(1)
     }
 
     async loadReleases (page) {
         console.log('Loading releases page', page)
-        const response = await axios.get(`https://api.github.com/repos/eugeny/tabby/releases?page=${page}`, {
+        const response = await fetch(`https://api.github.com/repos/eugeny/tabby/releases?page=${page}`, {
             headers: { Accept: 'application/vnd.github.v3+json' },
         })
-        this.releases = this.releases.concat(response.data.map(r => ({
+        const releases = await response.json()
+        this.releases = this.releases.concat(releases.map(r => ({
             name: r.name,
             version: r.tag_name,
-            content: marked(r.body),
+            content: this.domSanitizer.sanitize(SecurityContext.HTML, marked(r.body)) ?? '',
             date: new Date(r.created_at),
         })))
         this.lastPage = page
@@ -44,4 +46,5 @@ export class ReleaseNotesComponent extends BaseTabComponent {
     onScrolled () {
         this.loadReleases(this.lastPage + 1)
     }
+
 }

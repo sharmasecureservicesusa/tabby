@@ -1,3 +1,4 @@
+import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
 import deepClone from 'clone-deep'
 import { Injectable, Inject } from '@angular/core'
 import { ProfileProvider, NewTabParameters, ConfigService, SplitTabComponent, AppService, PartialProfile } from 'tabby-core'
@@ -8,21 +9,24 @@ import { ShellProvider, Shell, SessionOptions, LocalProfile } from './api'
 @Injectable({ providedIn: 'root' })
 export class LocalProfilesService extends ProfileProvider<LocalProfile> {
     id = 'local'
-    name = 'Local'
+    name = _('Local terminal')
     settingsComponent = LocalProfileSettingsComponent
     configDefaults = {
         options: {
             restoreFromPTYID: null,
             command: '',
             args: [],
+            homeDirArgs: [],
             cwd: null,
             env: {
                 __nonStructural: true,
             },
             width: null,
             height: null,
+            shellType: null,
             pauseAfterExit: false,
             runAsAdministrator: false,
+            fsBase: null,
         },
     }
 
@@ -45,20 +49,18 @@ export class LocalProfilesService extends ProfileProvider<LocalProfile> {
         }))
     }
 
-    async getNewTabParameters (profile: PartialProfile<LocalProfile>): Promise<NewTabParameters<TerminalTabComponent>> {
-        profile = deepClone(profile)
+    async getNewTabParameters (profile: LocalProfile): Promise<NewTabParameters<TerminalTabComponent>> {
+        profile = deepClone({ ...profile })
 
-        if (!profile.options?.cwd) {
+        if (!profile.options.cwd) {
             if (this.app.activeTab instanceof TerminalTabComponent && this.app.activeTab.session) {
-                profile.options ??= {}
-                profile.options.cwd = await this.app.activeTab.session.getWorkingDirectory() ?? undefined
+                profile.options.cwd = await this.app.activeTab.session.getWorkingDirectory() ?? null
             }
             if (this.app.activeTab instanceof SplitTabComponent) {
                 const focusedTab = this.app.activeTab.getFocusedTab()
 
                 if (focusedTab instanceof TerminalTabComponent && focusedTab.session) {
-                    profile.options ??= {}
-                    profile.options.cwd = await focusedTab.session.getWorkingDirectory() ?? undefined
+                    profile.options.cwd = await focusedTab.session.getWorkingDirectory() ?? null
                 }
             }
         }
@@ -78,9 +80,14 @@ export class LocalProfilesService extends ProfileProvider<LocalProfile> {
 
     optionsFromShell (shell: Shell): SessionOptions {
         return {
+            ...this.configDefaults.options,
             command: shell.command,
             args: shell.args ?? [],
+            homeDirArgs: shell.homeDirArgs ?? [],
             env: shell.env,
+            cwd: shell.cwd ?? null,
+            shellType: shell.shellType ?? null,
+            fsBase: shell.fsBase ?? null,
         }
     }
 

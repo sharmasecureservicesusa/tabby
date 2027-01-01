@@ -1,5 +1,4 @@
 import * as yaml from 'js-yaml'
-import axios from 'axios'
 import { Injectable } from '@angular/core'
 import { ConfigService, HostAppService, Logger, LogService, Platform, PlatformService } from 'tabby-core'
 
@@ -41,7 +40,7 @@ export class ConfigSyncService {
     }
 
     isAvailable (): boolean {
-        return this.config.store.enableExperimentalFeatures && this.hostApp.platform !== Platform.Web
+        return this.hostApp.platform !== Platform.Web
     }
 
     isEnabled (): boolean {
@@ -75,6 +74,10 @@ export class ConfigSyncService {
         })
     }
 
+    async deleteConfig (id: number): Promise<any> {
+        return this.request('DELETE', `/api/1/configs/${id}`)
+    }
+
     setConfig (config: Config): void {
         this.config.store.configSync.configID = config.id
         this.config.save()
@@ -86,7 +89,7 @@ export class ConfigSyncService {
             return
         }
         try {
-            const data = this.readConfigDataForSync()
+            const data = await this.readConfigDataForSync()
             const remoteData = yaml.load((await this.getConfig(this.config.store.configSync.configID)).content) as any
             for (const part of OPTIONAL_CONFIG_PARTS) {
                 if (!this.config.store.configSync.parts[part]) {
@@ -113,16 +116,19 @@ export class ConfigSyncService {
         try {
             const config = await this.getConfig(this.config.store.configSync.configID)
             const data = yaml.load(config.content) as any
+
             const localData = yaml.load(this.config.readRaw()) as any
             data.configSync = localData.configSync
 
-            for (const part of OPTIONAL_CONFIG_PARTS) {
-                if (!this.config.store.configSync.parts[part]) {
-                    data[part] = localData[part]
+            if (!data.encrypted) {
+                for (const part of OPTIONAL_CONFIG_PARTS) {
+                    if (!this.config.store.configSync.parts[part]) {
+                        data[part] = localData[part]
+                    }
                 }
             }
 
-            this.writeConfigDataFromSync(data)
+            await this.writeConfigDataFromSync(data)
             this.logger.debug('Config downloaded')
         } catch (error) {
             this.logger.error('Download failed:', error)
@@ -130,33 +136,61 @@ export class ConfigSyncService {
         }
     }
 
-    private readConfigDataForSync (): any {
-        const data = yaml.load(this.config.readRaw()) as any
+    async delete (config: Config): Promise<void> {
+        try {
+            await this.deleteConfig(config.id)
+            this.logger.debug('Config deleted')
+        } catch (error) {
+            this.logger.error('Delete failed:', error)
+            throw error
+        }
+    }
+
+    private async readConfigDataForSync (): Promise<any> {
+        const data = yaml.load(await this.platform.loadConfig()) as any
         delete data.configSync
         return data
     }
 
-    private writeConfigDataFromSync (data: any) {
-        this.config.writeRaw(yaml.dump(data))
+    private async writeConfigDataFromSync (data: any) {
+        await this.platform.saveConfig(yaml.dump(data))
+        await this.config.load()
+        await this.config.save()
     }
 
-    private async request (method: 'GET'|'POST'|'PATCH', url: string, params = {}) {
+    private async request (method: 'GET'|'POST'|'PATCH'|'DELETE', url: string, { data }: { data?: any } = {}) {
         if (this.config.store.configSync.host.endsWith('/')) {
             this.config.store.configSync.host = this.config.store.configSync.host.slice(0, -1)
         }
-        url = this.config.store.configSync.host + url
-        this.logger.debug(`${method} ${url}`, params)
+        const host: string = this.config.store.configSync.host
+        // Refuse to sync configuration over a plaintext channel. The remote
+        // payload is parsed as YAML and merged into the local config (including
+        // profiles whose `command`/`env` are later executed by the terminal),
+        // so a network attacker able to MITM cleartext HTTP could achieve
+        // arbitrary command execution on the next sync. Require HTTPS.
+        if (!/^https:\/\//i.test(host)) {
+            const message = `Config sync host must use HTTPS (got: ${host})`
+            this.logger.error(message)
+            throw new Error(message)
+        }
+        url = host + url
+        this.logger.debug(`${method} ${url}`, data)
         try {
-            const response = await axios.request({
-                url,
+            const response = await fetch(url, {
                 method,
                 headers: {
                     Authorization: `Bearer ${this.config.store.configSync.token}`,
+                    ...data !== undefined ? { 'Content-Type': 'application/json' } : {},
                 },
-                ...params,
+                body: data !== undefined ? JSON.stringify(data) : undefined,
             })
+            if (!response.ok) {
+                throw new Error(`${method} ${url} failed: ${response.status} ${response.statusText}`)
+            }
             this.logger.debug(response)
-            return response.data
+            // ponytail: DELETE returns empty 204, parse only if there's a body
+            const text = await response.text()
+            return text ? JSON.parse(text) : undefined
         } catch (error) {
             this.logger.error(error)
             throw error
@@ -165,13 +199,17 @@ export class ConfigSyncService {
 
     private async autoSync () {
         while (true) {
-            if (this.isEnabled() && this.config.store.configSync.auto) {
-                const cfg = await this.getConfig(this.config.store.configSync.configID)
-                if (new Date(cfg.modified_at) > this.lastRemoteChange) {
-                    this.logger.info('Remote config changed, downloading')
-                    this.download()
-                    this.lastRemoteChange = new Date(cfg.modified_at)
+            try {
+                if (this.isEnabled() && this.config.store.configSync.auto) {
+                    const cfg = await this.getConfig(this.config.store.configSync.configID)
+                    if (new Date(cfg.modified_at) > this.lastRemoteChange) {
+                        this.logger.info('Remote config changed, downloading')
+                        this.download()
+                        this.lastRemoteChange = new Date(cfg.modified_at)
+                    }
                 }
+            } catch (error) {
+                this.logger.debug('Recovering from autoSync network error')
             }
             await new Promise(resolve => setTimeout(resolve, 60000))
         }

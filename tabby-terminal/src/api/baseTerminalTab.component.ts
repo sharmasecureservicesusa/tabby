@@ -1,24 +1,39 @@
-import { Observable, Subject, Subscription, first } from 'rxjs'
+import { Observable, Subject, first, auditTime, debounce, interval } from 'rxjs'
 import { Spinner } from 'cli-spinner'
 import colors from 'ansi-colors'
-import { NgZone, OnInit, OnDestroy, Injector, ViewChild, HostBinding, Input, ElementRef, InjectFlags } from '@angular/core'
+import { NgZone, OnInit, OnDestroy, Injector, ViewChild, HostBinding, Input, ElementRef, InjectFlags, Component } from '@angular/core'
 import { trigger, transition, style, animate, AnimationTriggerMetadata } from '@angular/animations'
-import { AppService, ConfigService, BaseTabComponent, HostAppService, HotkeysService, NotificationsService, Platform, LogService, Logger, TabContextMenuItemProvider, SplitTabComponent, SubscriptionContainer, MenuItemOptions, PlatformService, HostWindowService, ResettableTimeout } from 'tabby-core'
+import { AppService, ConfigService, BaseTabComponent, HostAppService, HotkeysService, NotificationsService, Platform, LogService, Logger, SplitTabComponent, SubscriptionContainer, MenuItemOptions, PlatformService, HostWindowService, ResettableTimeout, TranslateService, ThemesService, FullyDefined, CommandLocation, CommandService } from 'tabby-core'
 
 import { BaseSession } from '../session'
-import { TerminalFrontendService } from '../services/terminalFrontend.service'
+import { TerminalNotification } from '../middleware/oscProcessing'
+
+/** Progress reported via OSC 9;4 is removed if the program doesn't update it for this long */
+const REPORTED_PROGRESS_TIMEOUT = 15000
+/** Most OSC 99 notifications kept around so that the program can close them */
+const MAX_CLOSABLE_NOTIFICATIONS = 16
 
 import { Frontend } from '../frontends/frontend'
-import { ResizeEvent } from './interfaces'
+import { XTermFrontend, XTermWebGLFrontend } from '../frontends/xtermFrontend'
+import { shouldUseWebGL } from '../frontends/webglSupport'
+import { ResizeEvent, BaseTerminalProfile } from './interfaces'
 import { TerminalDecorator } from './decorator'
+import { SearchPanelComponent } from '../components/searchPanel.component'
+import { MultifocusService } from '../services/multifocus.service'
+import { getTerminalBackgroundColor, normalizePasteLineEndings } from '../helpers'
 
+
+const INACTIVE_TAB_UNLOAD_DELAY = 1000 * 30
+const OSC_FOCUS_IN = Buffer.from('\x1b[I')
+const OSC_FOCUS_OUT = Buffer.from('\x1b[O')
 
 /**
  * A class to base your custom terminal tabs on
  */
-export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit, OnDestroy {
-    static template: string = require<string>('../components/baseTerminalTab.component.pug')
-    static styles: string[] = [require<string>('../components/baseTerminalTab.component.scss')]
+@Component({ template: '' })
+export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends BaseTabComponent implements OnInit, OnDestroy {
+    static template: string = require('../components/baseTerminalTab.component.pug')
+    static styles: string[] = [require('../components/baseTerminalTab.component.scss')]
     static animations: AnimationTriggerMetadata[] = [
         trigger('toolbarSlide', [
             transition(':enter', [
@@ -73,9 +88,6 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     @HostBinding('style.background-color') backgroundColor: string|null = null
 
     /** @hidden */
-    @HostBinding('class.top-padded') topPadded: boolean
-
-    /** @hidden */
     @HostBinding('class.toolbar-enabled') enableToolbar = false
 
     /** @hidden */
@@ -92,8 +104,10 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     frontendReady = new Subject<void>()
     size: ResizeEvent
 
+    profile: FullyDefined<P>
+
     /**
-     * Enables normall passthrough from session output to terminal input
+     * Enables normal passthrough from session output to terminal input
      */
     enablePassthrough = true
 
@@ -104,6 +118,8 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
 
     alternateScreenActive = false
 
+    @ViewChild(SearchPanelComponent, { 'static': false }) searchPanel?: SearchPanelComponent
+
     // Deps start
     config: ConfigService
     element: ElementRef
@@ -112,26 +128,35 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     protected hostApp: HostAppService
     protected hotkeys: HotkeysService
     protected platform: PlatformService
-    protected terminalContainersService: TerminalFrontendService
     protected notifications: NotificationsService
     protected log: LogService
     protected decorators: TerminalDecorator[] = []
-    protected contextMenuProviders: TabContextMenuItemProvider[]
     protected hostWindow: HostWindowService
+    protected translate: TranslateService
+    protected multifocus: MultifocusService
+    protected themes: ThemesService
+    protected commands: CommandService
     // Deps end
 
     protected logger: Logger
     protected output = new Subject<string>()
+    protected binaryOutput = new Subject<Buffer>()
     protected sessionChanged = new Subject<BaseSession|null>()
+    protected recentInputs = ''
     private bellPlayer: HTMLAudioElement
+    /** When the program last reported progress via OSC 9;4, which takes over from output-based detection */
+    private progressReportedAt = 0
+    /** Shown OSC 99 notifications by ID */
+    private closableNotifications = new Map<string, Notification>()
     private termContainerSubscriptions = new SubscriptionContainer()
-    private allFocusModeSubscription: Subscription|null = null
     private sessionHandlers = new SubscriptionContainer()
-    private sessionSupportsBracketedPaste = false
     private spinner = new Spinner({
         stream: {
             write: x => {
                 try {
+                    if (!this.frontend) {
+                        return
+                    }
                     this.writeRaw(x)
                 } catch {
                     this.spinner.stop()
@@ -139,10 +164,14 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             },
         },
     })
+
     private spinnerActive = false
+    private spinnerPaused = false
     private toolbarRevealTimeout = new ResettableTimeout(() => {
         this.revealToolbar = false
     }, 1000)
+
+    private frontendWriteLock = Promise.resolve()
 
     get input$ (): Observable<Buffer> {
         if (!this.frontend) {
@@ -152,6 +181,7 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     }
 
     get output$ (): Observable<string> { return this.output }
+    get binaryOutput$ (): Observable<Buffer> { return this.binaryOutput }
 
     get resize$ (): Observable<ResizeEvent> {
         if (!this.frontend) {
@@ -172,7 +202,7 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     get sessionChanged$ (): Observable<BaseSession|null> { return this.sessionChanged }
 
     constructor (protected injector: Injector) {
-        super()
+        super(injector)
 
         this.config = injector.get(ConfigService)
         this.element = injector.get(ElementRef)
@@ -181,15 +211,24 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.hostApp = injector.get(HostAppService)
         this.hotkeys = injector.get(HotkeysService)
         this.platform = injector.get(PlatformService)
-        this.terminalContainersService = injector.get(TerminalFrontendService)
         this.notifications = injector.get(NotificationsService)
         this.log = injector.get(LogService)
         this.decorators = injector.get<any>(TerminalDecorator, null, InjectFlags.Optional) as TerminalDecorator[]
-        this.contextMenuProviders = injector.get<any>(TabContextMenuItemProvider, null, InjectFlags.Optional) as TabContextMenuItemProvider[]
         this.hostWindow = injector.get(HostWindowService)
+        this.translate = injector.get(TranslateService)
+        this.multifocus = injector.get(MultifocusService)
+        this.themes = injector.get(ThemesService)
+        this.commands = injector.get(CommandService)
 
         this.logger = this.log.create('baseTerminalTab')
-        this.setTitle('Terminal')
+        this.setTitle(this.translate.instant('Terminal'))
+
+        this.subscribeUntilDestroyed(this.hotkeys.unfilteredHotkey$, async hotkey => {
+            // hotkey$ (and so terminal:search) is muted while an input has focus - e.g. the search box itself
+            if (hotkey === 'search' && this.hasFocus && document.querySelector('input:focus')) {
+                this.showSearch()
+            }
+        })
 
         this.subscribeUntilDestroyed(this.hotkeys.hotkey$, async hotkey => {
             if (!this.hasFocus) {
@@ -200,85 +239,65 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
                     if (this.frontend?.getSelection()) {
                         this.frontend.copySelection()
                         this.frontend.clearSelection()
-                        this.notifications.notice('Copied')
+                        this.notifications.notice(this.translate.instant('Copied'))
                     } else {
-                        if (this.parent && this.parent instanceof SplitTabComponent && this.parent._allFocusMode) {
-                            for (const tab of this.parent.getAllTabs()) {
-                                if (tab instanceof BaseTerminalTabComponent) {
-                                    tab.sendInput('\x03')
-                                }
-                            }
-                        } else {
-                            this.sendInput('\x03')
-                        }
+                        this.forEachFocusedTerminalPane(tab => tab.sendInput('\x03'))
                     }
                     break
-                case 'copy':
-                    this.frontend?.copySelection()
-                    this.frontend?.clearSelection()
-                    this.notifications.notice('Copied')
-                    break
-                case 'paste':
-                    this.paste()
-                    break
-                case 'select-all':
-                    this.frontend?.selectAll()
-                    break
-                case 'clear':
-                    this.frontend?.clear()
-                    break
-                case 'zoom-in':
-                    this.zoomIn()
-                    break
-                case 'zoom-out':
-                    this.zoomOut()
-                    break
-                case 'reset-zoom':
-                    this.resetZoom()
-                    break
                 case 'previous-word':
-                    this.sendInput({
-                        [Platform.Windows]: '\x1b[1;5D',
-                        [Platform.macOS]: '\x1bb',
-                        [Platform.Linux]: '\x1bb',
-                    }[this.hostApp.platform])
-                    break
-                case 'next-word':
-                    this.sendInput({
-                        [Platform.Windows]: '\x1b[1;5C',
-                        [Platform.macOS]: '\x1bf',
-                        [Platform.Linux]: '\x1bf',
-                    }[this.hostApp.platform])
-                    break
-                case 'delete-previous-word':
-                    this.sendInput('\x1b\x7f')
-                    break
-                case 'delete-next-word':
-                    this.sendInput({
-                        [Platform.Windows]: '\x1bd\x1b[3;5~',
-                        [Platform.macOS]: '\x1bd',
-                        [Platform.Linux]: '\x1bd',
-                    }[this.hostApp.platform])
-                    break
-                case 'search':
-                    this.showSearchPanel = true
-                    setImmediate(() => {
-                        this.element.nativeElement.querySelector('.search-input').focus()
+                    this.forEachFocusedTerminalPane(tab => {
+                        tab.sendInput({
+                            [Platform.Windows]: '\x1b[1;5D',
+                            [Platform.macOS]: '\x1bb',
+                            [Platform.Linux]: '\x1bb',
+                        }[this.hostApp.platform])
                     })
                     break
-                case 'pane-focus-all':
-                    this.focusAllPanes()
+                case 'next-word':
+                    this.forEachFocusedTerminalPane(tab => {
+                        tab.sendInput({
+                            [Platform.Windows]: '\x1b[1;5C',
+                            [Platform.macOS]: '\x1bf',
+                            [Platform.Linux]: '\x1bf',
+                        }[this.hostApp.platform])
+                    })
                     break
-                case 'copy-current-path':
-                    this.copyCurrentPath()
+                case 'delete-line':
+                    this.forEachFocusedTerminalPane(tab => {
+                        tab.sendInput('\x1bw')
+                    })
+                    break
+                case 'delete-previous-word':
+                    this.forEachFocusedTerminalPane(tab => {
+                        tab.sendInput('\u0017')
+                    })
+                    break
+                case 'delete-next-word':
+                    this.forEachFocusedTerminalPane(tab => {
+                        tab.sendInput({
+                            [Platform.Windows]: '\x1bd\x1b[3;5~',
+                            [Platform.macOS]: '\x1bd',
+                            [Platform.Linux]: '\x1bd',
+                        }[this.hostApp.platform])
+                    })
+                    break
+                case 'insert-new-line':
+                    this.forEachFocusedTerminalPane(tab => {
+                        tab.sendInput('\x1b\r')
+                    })
+                    break
+                case 'scroll-up':
+                    this.frontend?.scrollLines(-1)
+                    break
+                case 'scroll-down':
+                    this.frontend?.scrollLines(1)
                     break
             }
         })
 
         this.bellPlayer = document.createElement('audio')
-        this.bellPlayer.src = require('../bell.ogg').default
-
-        this.contextMenuProviders.sort((a, b) => a.weight - b.weight)
+        this.bellPlayer.src = require('../bell.ogg')
+        this.bellPlayer.load()
     }
 
     /** @hidden */
@@ -290,7 +309,15 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             this.frontend?.focus()
         })
 
-        this.frontend = this.terminalContainersService.getFrontend(this.session)
+        this.subscribeUntilDestroyed(this.platform.themeChanged$, () => {
+            this.configure()
+        })
+
+        const cls: new (..._) => Frontend = shouldUseWebGL(
+            this.config.store.terminal.frontend,
+            this.config.store.hacks.disableGPU,
+        ) ? XTermWebGLFrontend : XTermFrontend
+        this.frontend = new cls(this.injector)
 
         this.frontendReady$.pipe(first()).subscribe(() => {
             this.onFrontendReady()
@@ -299,6 +326,7 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.frontend.resize$.pipe(first()).subscribe(async ({ columns, rows }) => {
             this.size = { columns, rows }
             this.frontendReady.next()
+            this.frontendReady.complete()
 
             this.config.enabledServices(this.decorators).forEach(decorator => {
                 try {
@@ -309,10 +337,20 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             })
 
             setTimeout(() => {
-                this.session?.resize(columns, rows)
+                // Send the *current* size, not the one captured when the frontend
+                // first reported: if the layout settles to a different size while
+                // the session is still connecting, the captured value would arrive
+                // last and revert the pty to a stale geometry, permanently
+                // desyncing the shell's idea of the terminal size (#11759).
+                if (this.session) {
+                    this.session.resize(this.size.columns, this.size.rows)
+                }
             }, 1000)
 
             this.session?.releaseInitialDataBuffer()
+            this.sessionChanged$.subscribe(() => {
+                this.session?.releaseInitialDataBuffer()
+            })
         })
 
         this.alternateScreenActive$.subscribe(x => {
@@ -321,12 +359,12 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
 
         setImmediate(async () => {
             if (this.hasFocus) {
-                await this.frontend?.attach(this.content.nativeElement)
-                this.frontend?.configure()
+                await this.frontend?.attach(this.content.nativeElement, this.profile)
+                this.frontend?.configure(this.profile)
             } else {
                 this.focused$.pipe(first()).subscribe(async () => {
-                    await this.frontend?.attach(this.content.nativeElement)
-                    this.frontend?.configure()
+                    await this.frontend?.attach(this.content.nativeElement, this.profile)
+                    this.frontend?.configure(this.profile)
                 })
             }
         })
@@ -336,7 +374,7 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.configure()
 
         setTimeout(() => {
-            this.output.subscribe(() => {
+            this.binaryOutput$.subscribe(() => {
                 this.displayActivity()
             })
         }, 1000)
@@ -348,13 +386,27 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             if (this.config.store.terminal.bell === 'audible') {
                 this.bellPlayer.play()
             }
+            if (this.config.store.terminal.bellFlashFrame) {
+                this.hostWindow.flashFrame()
+            }
+            if (!this.hasFocus) {
+                this.displayActivity()
+            }
         })
 
         this.frontend.focus()
 
         this.blurred$.subscribe(() => {
-            this.cancelFocusAllPanes()
+            this.multifocus.cancel()
         })
+
+        this.visibility$
+            .pipe(debounce(visibility => interval(visibility ? 0 : INACTIVE_TAB_UNLOAD_DELAY)))
+            .subscribe(visibility => {
+                if (visibility && this.frontend instanceof XTermFrontend) {
+                    this.frontend.reactivate()
+                }
+            })
     }
 
     protected onFrontendReady (): void {
@@ -367,16 +419,15 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
                 this.frontend!.write('\r\n\r\n')
             }
         }
+
+        this.input$.subscribe(data => {
+            this.recentInputs += data
+            this.recentInputs = this.recentInputs.substring(this.recentInputs.length - 32)
+        })
     }
 
     async buildContextMenu (): Promise<MenuItemOptions[]> {
-        let items: MenuItemOptions[] = []
-        for (const section of await Promise.all(this.contextMenuProviders.map(x => x.getItems(this)))) {
-            items = items.concat(section)
-            items.push({ type: 'separator' })
-        }
-        items.splice(items.length - 1, 1)
-        return items
+        return this.commands.buildContextMenu([{ tab: this }], CommandLocation.TabBodyMenu)
     }
 
     /**
@@ -386,8 +437,8 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         if (!(data instanceof Buffer)) {
             data = Buffer.from(data, 'utf-8')
         }
-        this.session?.write(data)
-        if (this.config.store.terminal.scrollOnInput) {
+        this.session?.feedFromTerminal(data)
+        if (this.config.store.terminal.scrollOnInput && !data.equals(OSC_FOCUS_IN) && !data.equals(OSC_FOCUS_OUT)) {
             this.frontend?.scrollToBottom()
         }
     }
@@ -395,18 +446,18 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     /**
      * Feeds input into the terminal frontend
      */
-    write (data: string): void {
-        this.withSpinnerPaused(() => {
-            this.writeRaw(data)
-        })
+    async write (data: string): Promise<void> {
+        this.frontendWriteLock = this.frontendWriteLock.then(() =>
+            this.withSpinnerPaused(() => this.writeRaw(data)))
+        await this.frontendWriteLock
     }
 
-    protected writeRaw (data: string): void {
+    protected async writeRaw (data: string): Promise<void> {
         if (!this.frontend) {
             throw new Error('Frontend not ready')
         }
 
-        if (this.config.store.terminal.detectProgress) {
+        if (this.config.store.terminal.detectProgress && Date.now() - this.progressReportedAt > REPORTED_PROGRESS_TIMEOUT) {
             const percentageMatch = /(^|[^\d])(\d+(\.\d+)?)%([^\d]|$)/.exec(data)
             if (!this.alternateScreenActive && percentageMatch) {
                 const percentage = percentageMatch[3] ? parseFloat(percentageMatch[2]) : parseInt(percentageMatch[2])
@@ -418,46 +469,52 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             }
         }
 
-        if (data.includes('\x1b[?2004h')) {
-            this.sessionSupportsBracketedPaste = true
-        }
-        if (data.includes('\x1b[?2004l')) {
-            this.sessionSupportsBracketedPaste = false
-        }
-
-        this.frontend.write(data)
+        await this.frontend.write(data)
     }
 
     async paste (): Promise<void> {
-        let data = this.platform.readClipboard()
-        if (this.config.store.terminal.bracketedPaste && this.sessionSupportsBracketedPaste) {
-            data = `\x1b[200~${data}\x1b[201~`
+        let data = normalizePasteLineEndings(this.platform.readClipboard())
+
+        if (this.config.store.terminal.replaceNewlinesWithSpacesOnPaste) {
+            data = data.replace(/[\r\n]+/g, ' ')
         }
-        if (this.hostApp.platform === Platform.Windows) {
-            data = data.replaceAll('\r\n', '\r')
-        } else {
-            data = data.replaceAll('\n', '\r')
+
+        if (this.config.store.terminal.trimWhitespaceOnPaste && data.indexOf('\r') === data.length - 1) {
+            // Ends with a newline and has no other line breaks
+            data = data.substring(0, data.length - 1)
         }
 
         if (!this.alternateScreenActive) {
-            data = data.trim()
-
-            if (data.includes('\r') && this.config.store.terminal.warnOnMultilinePaste) {
-                const buttons = ['Paste', 'Cancel']
+            if ((data.includes('\r') || data.includes('\n')) && this.config.store.terminal.warnOnMultilinePaste) {
+                const buttons = [
+                    this.translate.instant('Paste'),
+                    this.translate.instant('Cancel'),
+                ]
                 const result = (await this.platform.showMessageBox(
                     {
                         type: 'warning',
-                        detail: data,
-                        message: `Paste multiple lines?`,
+                        detail: data.slice(0, 1000),
+                        message: this.translate.instant('Paste multiple lines?'),
                         buttons,
                         defaultId: 0,
                         cancelId: 1,
-                    }
+                    },
                 )).response
                 if (result === 1) {
                     return
                 }
+            } else {
+                if (this.config.store.terminal.trimWhitespaceOnPaste) {
+                    data = data.trimEnd()
+                    if (!data.includes('\r')) {
+                        data = data.trimStart()
+                    }
+                }
             }
+        }
+
+        if (this.config.store.terminal.bracketedPaste && this.frontend?.supportsBracketedPaste()) {
+            data = `\x1b[200~${data}\x1b[201~`
         }
         this.sendInput(data)
     }
@@ -466,19 +523,9 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
      * Applies the user settings to the terminal
      */
     configure (): void {
-        this.frontend?.configure()
+        this.frontend?.configure(this.profile)
 
-        this.topPadded = this.hostApp.platform === Platform.macOS
-            && this.config.store.appearance.frame === 'thin'
-            && this.config.store.appearance.tabsLocation !== 'top'
-
-        if (this.config.store.terminal.background === 'colorScheme') {
-            if (this.config.store.terminal.colorScheme.background) {
-                this.backgroundColor = this.config.store.terminal.colorScheme.background
-            }
-        } else {
-            this.backgroundColor = null
-        }
+        this.backgroundColor = getTerminalBackgroundColor(this.config, this.themes, this.profile.terminalColorScheme)
     }
 
     zoomIn (): void {
@@ -496,34 +543,18 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.frontend?.setZoom(this.zoom)
     }
 
-    focusAllPanes (): void {
-        if (this.allFocusModeSubscription) {
-            return
-        }
-        if (this.parent instanceof SplitTabComponent) {
-            const parent = this.parent
-            parent._allFocusMode = true
-            parent.layout()
-            this.allFocusModeSubscription = this.frontend?.input$.subscribe(data => {
-                for (const tab of parent.getAllTabs()) {
-                    if (tab !== this && tab instanceof BaseTerminalTabComponent) {
-                        tab.sendInput(data)
-                    }
-                }
-            }) ?? null
-        }
-    }
+    showSearch (): void {
+        this.showSearchPanel = true
+        setImmediate(() => {
+            const input = this.element.nativeElement.querySelector('.search-input')
+            const selectedText = (this.frontend?.getSelection() ?? '').trim()
+            if (input && selectedText.length) {
+                input.value = selectedText
+            }
 
-    cancelFocusAllPanes (): void {
-        if (!this.allFocusModeSubscription) {
-            return
-        }
-        if (this.parent instanceof SplitTabComponent) {
-            this.allFocusModeSubscription.unsubscribe()
-            this.allFocusModeSubscription = null
-            this.parent._allFocusMode = false
-            this.parent.layout()
-        }
+            input?.focus()
+            input?.select()
+        })
     }
 
     async copyCurrentPath (): Promise<void> {
@@ -533,19 +564,21 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         }
         if (cwd) {
             this.platform.setClipboard({ text: cwd })
-            this.notifications.notice('Copied')
+            this.notifications.notice(this.translate.instant('Copied'))
         } else {
-            this.notifications.error('Shell does not support current path detection')
+            this.notifications.error(this.translate.instant('Shell does not support current path detection'))
         }
     }
 
     /** @hidden */
     ngOnDestroy (): void {
         super.ngOnDestroy()
+        this.stopSpinner()
     }
 
     async destroy (): Promise<void> {
         this.frontend?.detach(this.content.nativeElement)
+        this.frontend?.destroy()
         this.frontend = undefined
         this.content.nativeElement.remove()
         this.detachTermContainerHandlers()
@@ -557,6 +590,8 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             }
         })
         this.output.complete()
+        this.binaryOutput.complete()
+        this.frontendReady.complete()
 
         super.destroy()
         if (this.session?.open) {
@@ -568,13 +603,47 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.termContainerSubscriptions.cancelAll()
     }
 
-    protected async handleRightClick (event: MouseEvent): Promise<void> {
+    private rightMouseDownTime = 0
+    private rightClickLeftToApp = false
+
+    protected async handleRightMouseDown (event: MouseEvent): Promise<void> {
         event.preventDefault()
         event.stopPropagation()
+        this.rightMouseDownTime = Date.now()
         if (this.config.store.terminal.rightClick === 'menu') {
             this.platform.popupContextMenu(await this.buildContextMenu(), event)
-        } else if (this.config.store.terminal.rightClick === 'paste') {
-            this.paste()
+        }
+    }
+
+    protected async handleRightMouseUp (event: MouseEvent): Promise<void> {
+        event.preventDefault()
+        event.stopPropagation()
+        if (this.config.store.terminal.rightClick === 'paste'
+            || this.config.store.terminal.rightClick === 'clipboard') {
+            const duration = Date.now() - this.rightMouseDownTime
+            if (duration < 250) {
+                // A right click doesn't fire the `click` event that normally focuses a
+                // terminal pane, so activate/focus this pane before pasting: the
+                // clipboard text should land in the prompt under the cursor (and
+                // subsequent keystrokes should go there) without a prior click.
+                if (this.parent instanceof SplitTabComponent && !this.parent._allFocusMode && this.parent.getFocusedTab() !== this) {
+                    this.parent.focus(this)
+                } else {
+                    this.frontend?.focus()
+                }
+                if (this.config.store.terminal.rightClick === 'paste') {
+                    this.paste()
+                } else if (this.config.store.terminal.rightClick === 'clipboard') {
+                    if (this.frontend?.getSelection()) {
+                        this.frontend.copySelection()
+                        this.frontend.clearSelection()
+                    } else {
+                        this.paste()
+                    }
+                }
+            } else {
+                this.platform.popupContextMenu(await this.buildContextMenu(), event)
+            }
         }
     }
 
@@ -600,10 +669,11 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.termContainerSubscriptions.subscribe(this.focused$, () => this.frontend && (this.frontend.enableResizing = true))
         this.termContainerSubscriptions.subscribe(this.blurred$, () => this.frontend && (this.frontend.enableResizing = false))
 
-        this.termContainerSubscriptions.subscribe(this.frontend.mouseEvent$, event => {
+        const frontend = this.frontend
+        this.termContainerSubscriptions.subscribe(frontend.mouseEvent$, event => {
             if (event.type === 'mousedown') {
                 if (event.which === 1) {
-                    this.cancelFocusAllPanes()
+                    this.multifocus.cancel()
                 }
                 if (event.which === 2) {
                     if (this.config.store.terminal.pasteOnMiddleClick) {
@@ -614,7 +684,21 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
                     return
                 }
                 if (event.which === 3 || event.which === 1 && event.ctrlKey) {
-                    this.handleRightClick(event)
+                    // Right-click is off and the app tracks the mouse: xterm has reported
+                    // the press and listens for the release on `document`, so leave both
+                    // events alone. Decided on the press, as the app may change modes in response.
+                    this.rightClickLeftToApp = this.config.store.terminal.rightClick === 'off' && frontend.isMouseTrackingActive()
+                    if (!this.rightClickLeftToApp) {
+                        this.handleRightMouseDown(event)
+                    }
+                    return
+                }
+            }
+            if (event.type === 'mouseup') {
+                if (event.which === 3 || event.which === 1 && event.ctrlKey) {
+                    if (!this.rightClickLeftToApp) {
+                        this.handleRightMouseUp(event)
+                    }
                     return
                 }
             }
@@ -622,9 +706,9 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
                 let wheelDeltaY = 0
 
                 if ('wheelDeltaY' in event) {
-                    wheelDeltaY = (event as MouseWheelEvent)['wheelDeltaY']
+                    wheelDeltaY = (event as unknown as WheelEvent)['wheelDeltaY']
                 } else {
-                    wheelDeltaY = (event as MouseWheelEvent)['deltaY']
+                    wheelDeltaY = (event as unknown as WheelEvent).deltaY
                 }
 
                 if (event.altKey) {
@@ -639,7 +723,7 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             this.sendInput(data)
         })
 
-        this.termContainerSubscriptions.subscribe(this.frontend.resize$, ({ columns, rows }) => {
+        this.termContainerSubscriptions.subscribe(this.frontend.resize$.pipe(auditTime(100)), ({ columns, rows }) => {
             this.logger.debug(`Resizing to ${columns}x${rows}`)
             this.size = { columns, rows }
             this.zone.run(() => {
@@ -682,6 +766,10 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         window.localStorage.pinTerminalToolbar = this.pinToolbar
     }
 
+    @HostBinding('class.with-title-inset') get hasTitleInset (): boolean {
+        return this.hostApp.platform === Platform.macOS && this.config.store.appearance.tabsLocation !== 'top' && this.config.store.appearance.frame === 'thin'
+    }
+
     protected attachSessionHandler <T> (observable: Observable<T>, handler: (v: T) => void): void {
         this.sessionHandlers.subscribe(observable, handler)
     }
@@ -699,16 +787,105 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
             }
         })
 
-        if (destroyOnSessionClose) {
-            this.attachSessionHandler(this.session.closed$, () => {
-                this.frontend?.destroy()
-                this.destroy()
-            })
-        }
+        this.attachSessionHandler(this.session.binaryOutput$, data => {
+            if (this.enablePassthrough) {
+                this.binaryOutput.next(data)
+            }
+        })
+
+        this.attachSessionHandler(this.session.closed$, () => {
+            this.onSessionClosed(destroyOnSessionClose)
+        })
 
         this.attachSessionHandler(this.session.destroyed$, () => {
-            this.setSession(null)
+            this.onSessionDestroyed()
         })
+
+        this.attachSessionHandler(this.session.oscProcessor.copyRequested$, content => {
+            this.platform.setClipboard({ text: content })
+            this.notifications.notice(this.translate.instant('Copied'))
+        })
+
+        this.attachSessionHandler(this.session.oscProcessor.notificationRequested$, notification => {
+            this.showTerminalNotification(notification)
+        })
+
+        this.attachSessionHandler(this.session.oscProcessor.notificationCloseRequested$, id => {
+            this.closableNotifications.get(id)?.close()
+            this.closableNotifications.delete(id)
+        })
+
+        this.attachSessionHandler(this.session.oscProcessor.progressReported$, progress => {
+            this.progressReportedAt = progress ? Date.now() : 0
+            this.setProgress(progress && (progress.value ?? 'indeterminate'), REPORTED_PROGRESS_TIMEOUT)
+        })
+    }
+
+    /**
+     * Shows a desktop notification requested by the program running in the terminal,
+     * unless the user is already looking at this terminal.
+     */
+    protected showTerminalNotification (notification: TerminalNotification): void {
+        const focused = this.hasFocus && document.hasFocus()
+        const visible = this.visibility.value && !document.hidden
+        if (!this.config.store.terminal.desktopNotifications || focused || notification.occasion === 'invisible' && visible) {
+            return
+        }
+        this.displayActivity()
+
+        const session = this.session
+        const { id } = notification
+        const shown = new Notification(notification.title ? notification.title : this.title, { body: notification.body })
+        shown.addEventListener('click', () => {
+            if (notification.focusOnClick) {
+                this.hostWindow.bringToFront()
+                const parent = this.app.getParentTab(this)
+                this.app.selectTab(parent ?? this)
+                parent?.focus(this)
+            }
+            if (notification.reportClick && session === this.session) {
+                session?.oscProcessor.reportNotificationClick(id)
+            }
+        })
+
+        if (id) {
+            this.closableNotifications.delete(id)
+            this.closableNotifications.set(id, shown)
+            shown.addEventListener('close', () => {
+                if (this.closableNotifications.get(id) === shown) {
+                    this.closableNotifications.delete(id)
+                }
+            })
+            if (this.closableNotifications.size > MAX_CLOSABLE_NOTIFICATIONS) {
+                this.closableNotifications.delete(this.closableNotifications.keys().next().value!)
+            }
+        }
+    }
+
+    /**
+     * Method called when session is closed.
+     */
+    protected onSessionClosed (destroyOnSessionClose = false): void {
+        // Pinning only guards against manual close (see AppService.closeTab);
+        // a shell exiting closes the tab normally per behaviorOnSessionEnd.
+        if (destroyOnSessionClose || this.shouldTabBeDestroyedOnSessionClose()) {
+            this.destroy()
+        }
+    }
+
+    /**
+     * Return true if tab should be destroyed on session closed.
+     */
+    protected shouldTabBeDestroyedOnSessionClose (): boolean {
+        const behavior = this.profile.behaviorOnSessionEnd
+        return behavior === 'close' || behavior === 'auto' && this.isSessionExplicitlyTerminated()
+    }
+
+    /**
+     * Method called when session is destroyed. Set the session to null
+     */
+    protected onSessionDestroyed (): void {
+        this.setSession(null)
     }
 
     protected detachSessionHandlers (): void {
@@ -716,15 +893,17 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
     }
 
     protected startSpinner (text?: string): void {
-        if (this.spinnerActive) {
+        if (this.spinnerActive || this.spinnerPaused) {
             return
         }
         if (text) {
             this.spinner.text = text
         }
         this.spinner.setSpinnerString(6)
-        this.spinner.start()
         this.spinnerActive = true
+        this.zone.runOutsideAngular(() => {
+            this.spinner.start()
+        })
     }
 
     protected stopSpinner (): void {
@@ -735,12 +914,39 @@ export class BaseTerminalTabComponent extends BaseTabComponent implements OnInit
         this.spinnerActive = false
     }
 
-    protected withSpinnerPaused (work: () => void): void {
-        const wasActive = this.spinnerActive
-        this.stopSpinner()
-        work()
-        if (wasActive) {
-            this.startSpinner()
+    protected async withSpinnerPaused (work: () => any): Promise<void> {
+        this.spinnerPaused = true
+        if (this.spinnerActive) {
+            this.spinner.stop(true)
         }
+        try {
+            await work()
+        } finally {
+            this.spinnerPaused = false
+            if (this.spinnerActive) {
+                this.zone.runOutsideAngular(() => {
+                    this.spinner.start()
+                })
+            }
+        }
+    }
+
+    forEachFocusedTerminalPane (cb: (tab: BaseTerminalTabComponent<any>) => void): void {
+        if (this.parent && this.parent instanceof SplitTabComponent && this.parent._allFocusMode) {
+            for (const tab of this.parent.getAllTabs()) {
+                if (tab instanceof BaseTerminalTabComponent) {
+                    cb(tab)
+                }
+            }
+        } else {
+            cb(this)
+        }
+    }
+
+    /**
+     * Return true if the user explicitly exit the session
+     */
+    protected isSessionExplicitlyTerminated (): boolean {
+        return false
     }
 }

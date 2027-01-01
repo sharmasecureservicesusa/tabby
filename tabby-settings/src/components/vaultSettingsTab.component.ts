@@ -1,24 +1,28 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
-import { Component } from '@angular/core'
+import { Component, HostBinding } from '@angular/core'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { BaseComponent, VaultService, VaultSecret, Vault, PlatformService, ConfigService, VAULT_SECRET_TYPE_FILE, PromptModalComponent, VaultFileSecret } from 'tabby-core'
+import { BaseComponent, VaultService, VaultSecret, Vault, PlatformService, ConfigService, VAULT_SECRET_TYPE_FILE, PromptModalComponent, VaultFileSecret, TranslateService } from 'tabby-core'
 import { SetVaultPassphraseModalComponent } from './setVaultPassphraseModal.component'
+import { ShowSecretModalComponent } from './showSecretModal.component'
 
 
 /** @hidden */
 @Component({
     selector: 'vault-settings-tab',
-    template: require('./vaultSettingsTab.component.pug'),
+    templateUrl: './vaultSettingsTab.component.pug',
 })
 export class VaultSettingsTabComponent extends BaseComponent {
     vaultContents: Vault|null = null
     VAULT_SECRET_TYPE_FILE = VAULT_SECRET_TYPE_FILE
+    searchTerm = ''
+    @HostBinding('class.content-box') true
 
     constructor (
         public vault: VaultService,
         public config: ConfigService,
         private platform: PlatformService,
         private ngbModal: NgbModal,
+        private translate: TranslateService,
     ) {
         super()
         if (vault.isOpen()) {
@@ -30,22 +34,34 @@ export class VaultSettingsTabComponent extends BaseComponent {
         this.vaultContents = await this.vault.load()
     }
 
+    get filteredSecrets (): VaultSecret[] {
+        const term = this.searchTerm.toLowerCase()
+        return this.vaultContents?.secrets.filter(
+            secret => this.getSecretLabel(secret).toLowerCase().includes(term),
+        ) ?? []
+    }
+
     async enableVault () {
         const modal = this.ngbModal.open(SetVaultPassphraseModalComponent)
-        const newPassphrase = await modal.result
-        await this.vault.setEnabled(true, newPassphrase)
-        this.vaultContents = await this.vault.load(newPassphrase)
+        const newPassphrase = await modal.result.catch(() => null)
+        if (newPassphrase) {
+            await this.vault.setEnabled(true, newPassphrase)
+            this.vaultContents = await this.vault.load(newPassphrase)
+        }
     }
 
     async disableVault () {
         if ((await this.platform.showMessageBox(
             {
                 type: 'warning',
-                message: 'Delete vault contents?',
-                buttons: ['Delete', 'Keep'],
+                message: this.translate.instant('Delete vault contents?'),
+                buttons: [
+                    this.translate.instant('Delete'),
+                    this.translate.instant('Keep'),
+                ],
                 defaultId: 1,
                 cancelId: 1,
-            }
+            },
         )).response === 0) {
             await this.vault.setEnabled(false)
         }
@@ -59,8 +75,10 @@ export class VaultSettingsTabComponent extends BaseComponent {
             return
         }
         const modal = this.ngbModal.open(SetVaultPassphraseModalComponent)
-        const newPassphrase = await modal.result
-        this.vault.save(this.vaultContents, newPassphrase)
+        const newPassphrase = await modal.result.catch(() => null)
+        if (newPassphrase) {
+            this.vault.save(this.vaultContents, newPassphrase)
+        }
     }
 
     async toggleConfigEncrypted () {
@@ -75,16 +93,30 @@ export class VaultSettingsTabComponent extends BaseComponent {
 
     getSecretLabel (secret: VaultSecret) {
         if (secret.type === 'ssh:password') {
-            return `SSH password for ${(secret as any).key.user}@${(secret as any).key.host}:${(secret as any).key.port}`
+            return this.translate.instant('SSH password for {user}@{host}:{port}', (secret as any).key)
         }
         if (secret.type === 'ssh:key-passphrase') {
-            return `Passphrase for a private key with hash ${(secret as any).key.hash.substring(0, 8)}...`
+            return this.translate.instant('Passphrase for a private key with hash {hash}...', { hash: (secret as any).key.hash.substring(0, 8) })
         }
         if (secret.type === VAULT_SECRET_TYPE_FILE) {
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
-            return `File: ${(secret as VaultFileSecret).key.description}`
+            return this.translate.instant('File: {description}', (secret as VaultFileSecret).key)
         }
-        return `Unknown secret of type ${secret.type} for ${JSON.stringify(secret.key)}`
+        // A plugin's secret: listed by the description its key carries, when it has one
+        if (typeof (secret.key as any).description === 'string' && (secret.key as any).description) {
+            return (secret.key as any).description
+        }
+        return this.translate.instant('Unknown secret of type {type} for {key}', { type: secret.type, key: JSON.stringify(secret.key) })
+    }
+
+    showSecret (secret: VaultSecret) {
+        if (!this.vaultContents) {
+            return
+        }
+        const modal = this.ngbModal.open(ShowSecretModalComponent)
+        modal.componentInstance.title = this.getSecretLabel(secret)
+        modal.componentInstance.secret = secret
+
     }
 
     removeSecret (secret: VaultSecret) {
@@ -102,17 +134,17 @@ export class VaultSettingsTabComponent extends BaseComponent {
         }
         await this.vault.updateSecret(secret, {
             ...secret,
-            value: (await transfers[0].readAll()).toString('base64'),
+            value: Buffer.from(await transfers[0].readAll()).toString('base64'),
         })
         this.loadVault()
     }
 
     async renameFile (secret: VaultFileSecret) {
         const modal = this.ngbModal.open(PromptModalComponent)
-        modal.componentInstance.prompt = 'New name'
+        modal.componentInstance.prompt = this.translate.instant('New name')
         modal.componentInstance.value = secret.key.description
 
-        const description = (await modal.result)?.value
+        const description = (await modal.result.catch(() => null))?.value
         if (!description) {
             return
         }
@@ -142,4 +174,6 @@ export class VaultSettingsTabComponent extends BaseComponent {
             download.close()
         }
     }
+
+    castAny = (x: any) => x
 }

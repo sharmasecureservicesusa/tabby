@@ -1,76 +1,66 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
-import { Component, Input, Optional, Inject, HostBinding, HostListener, NgZone } from '@angular/core'
-import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { TabContextMenuItemProvider } from '../api/tabContextMenuProvider'
-import { BaseTabComponent } from './baseTab.component'
-import { RenameTabModalComponent } from './renameTabModal.component'
-import { HotkeysService } from '../services/hotkeys.service'
+import { Component, Input, HostBinding, HostListener, NgZone } from '@angular/core'
+import { auditTime } from 'rxjs'
+
+import { BaseTabComponent, TabProgress } from './baseTab.component'
+// must load before app.service: splitTab <-> app.service is a cycle that only resolves in this order
+import { SplitTabComponent } from './splitTab.component'
 import { AppService } from '../services/app.service'
 import { HostAppService, Platform } from '../api/hostApp'
 import { ConfigService } from '../services/config.service'
-import { BaseComponent } from './base.component'
+import { CommandService } from '../services/commands.service'
 import { MenuItemOptions } from '../api/menu'
 import { PlatformService } from '../api/platform'
+import { CommandContext, CommandLocation } from '../api/commands'
+
+import { BaseComponent } from './base.component'
 
 /** @hidden */
 @Component({
     selector: 'tab-header',
-    template: require('./tabHeader.component.pug'),
-    styles: [require('./tabHeader.component.scss')],
+    templateUrl: './tabHeader.component.pug',
+    styleUrls: ['./tabHeader.component.scss'],
 })
 export class TabHeaderComponent extends BaseComponent {
     @Input() index: number
     @Input() @HostBinding('class.active') active: boolean
     @Input() tab: BaseTabComponent
-    @Input() progress: number|null
+    @Input() progress: TabProgress
     Platform = Platform
 
     constructor (
         public app: AppService,
         public config: ConfigService,
         public hostApp: HostAppService,
-        private ngbModal: NgbModal,
-        private hotkeys: HotkeysService,
         private platform: PlatformService,
+        private commands: CommandService,
         private zone: NgZone,
-        @Optional() @Inject(TabContextMenuItemProvider) protected contextMenuProviders: TabContextMenuItemProvider[],
     ) {
         super()
-        this.subscribeUntilDestroyed(this.hotkeys.hotkey$, (hotkey) => {
-            if (this.app.activeTab === this.tab) {
-                if (hotkey === 'rename-tab') {
-                    this.showRenameTabModal()
-                }
-            }
-        })
-        this.contextMenuProviders.sort((a, b) => a.weight - b.weight)
     }
 
     ngOnInit () {
-        this.subscribeUntilDestroyed(this.tab.progress$, progress => {
+        this.subscribeUntilDestroyed(this.tab.progress$.pipe(
+            auditTime(300),
+        ), progress => {
             this.zone.run(() => {
                 this.progress = progress
             })
         })
     }
 
-    showRenameTabModal (): void {
-        const modal = this.ngbModal.open(RenameTabModalComponent)
-        modal.componentInstance.value = this.tab.customTitle || this.tab.title
-        modal.result.then(result => {
-            this.tab.setTitle(result)
-            this.tab.customTitle = result
-            this.app.emitTabsChanged()
-        }).catch(() => null)
-    }
-
     async buildContextMenu (): Promise<MenuItemOptions[]> {
-        let items: MenuItemOptions[] = []
-        for (const section of await Promise.all(this.contextMenuProviders.map(x => x.getItems(this.tab, this)))) {
-            items.push({ type: 'separator' })
-            items = items.concat(section)
+        const contexts: CommandContext[] = [{ tab: this.tab }]
+
+        // Top-level tab menu
+        if (this.tab instanceof SplitTabComponent) {
+            const tab = this.tab.getFocusedTab()
+            if (tab) {
+                contexts.push({ tab })
+            }
         }
-        return items.slice(1)
+
+        return this.commands.buildContextMenu(contexts, CommandLocation.TabHeaderMenu)
     }
 
     onTabDragStart (tab: BaseTabComponent) {
@@ -88,8 +78,16 @@ export class TabHeaderComponent extends BaseComponent {
         return this.config.store.appearance.flexTabs
     }
 
-    @HostListener('dblclick') onDoubleClick (): void {
-        this.showRenameTabModal()
+    @HostBinding('style.background-color') get tintedActiveTabBackground (): string|null {
+        if (!this.active || !this.tab.color) {
+            return null
+        }
+        return `color-mix(in srgb, ${this.tab.color} 20%, var(--body-bg))`
+    }
+
+    @HostListener('dblclick', ['$event']) onDoubleClick ($event: MouseEvent): void {
+        this.app.renameTab(this.tab)
+        $event.stopPropagation()
     }
 
     @HostListener('mousedown', ['$event']) async onMouseDown ($event: MouseEvent) {

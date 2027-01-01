@@ -1,7 +1,8 @@
-import { Observable, Subject, distinctUntilChanged, debounceTime } from 'rxjs'
-import { EmbeddedViewRef, ViewContainerRef, ViewRef } from '@angular/core'
+import { Observable, Subject, BehaviorSubject, distinctUntilChanged, filter, debounce, timer } from 'rxjs'
+import { EmbeddedViewRef, Injector, ViewContainerRef, ViewRef } from '@angular/core'
 import { RecoveryToken } from '../api/tabRecovery'
 import { BaseComponent } from './base.component'
+import { ConfigService } from '../services/config.service'
 
 /**
  * Represents an active "process" inside a tab,
@@ -11,9 +12,20 @@ export interface BaseTabProcess {
     name: string
 }
 
+export interface GetRecoveryTokenOptions {
+    includeState: boolean
+}
+
+/**
+ * Progress shown on a tab: a percentage between 0 and 100,
+ * `'indeterminate'` when the tab is busy without a known percentage, or `null` for none
+ */
+export type TabProgress = number | 'indeterminate' | null
+
 /**
  * Abstract base class for custom tab components
  */
+// @Component({ template: '' })
 export abstract class BaseTabComponent extends BaseComponent {
     /**
      * Parent tab (usually a SplitTabComponent)
@@ -28,7 +40,12 @@ export abstract class BaseTabComponent extends BaseComponent {
     /**
      * User-defined title override
      */
-    customTitle: string
+    customTitle = ''
+
+    /**
+     * Whether the user-defined title is shown inside a split pane
+     */
+    customTitleVisible = true
 
     /**
      * Last tab activity state
@@ -43,7 +60,41 @@ export abstract class BaseTabComponent extends BaseComponent {
     /**
      * CSS color override for the tab's header
      */
-    color: string|null = null
+    get color (): string|null { return this._color }
+    set color (value: string|null) { this._color = value }
+    private _color: string|null = null
+
+    /**
+     * icon override for the tab's header
+     */
+    get icon (): string|null { return this._icon }
+    set icon (value: string|null) { this._icon = value }
+    private _icon: string|null = null
+
+    get pinned (): boolean { return this._pinned }
+
+    set pinned (value: boolean) {
+        this._pinned = value
+        this.recoveryStateChangedHint.next()
+    }
+
+    private _pinned = false
+
+    get effectivelyPinned (): boolean {
+        if (this.pinned) {
+            return true
+        }
+
+        let parent = this.parent
+        while (parent) {
+            if (parent.pinned) {
+                return true
+            }
+            parent = parent.parent ?? null
+        }
+
+        return false
+    }
 
     hasFocus = false
 
@@ -57,31 +108,43 @@ export abstract class BaseTabComponent extends BaseComponent {
     /* @hidden */
     viewContainerEmbeddedRef?: EmbeddedViewRef<any>
 
-    private progressClearTimeout: number
     private titleChange = new Subject<string>()
     private focused = new Subject<void>()
     private blurred = new Subject<void>()
-    private progress = new Subject<number|null>()
-    private activity = new Subject<boolean>()
+    protected visibility = new BehaviorSubject<boolean>(false)
+    protected progress = new BehaviorSubject<TabProgress>(null)
+    protected activity = new BehaviorSubject<boolean>(false)
     private destroyed = new Subject<void>()
 
     private _destroyCalled = false
+    private progressClearDelay: number|null = 5000
 
     get focused$ (): Observable<void> { return this.focused }
     get blurred$ (): Observable<void> { return this.blurred }
+    /* @hidden */
+    get visibility$ (): Observable<boolean> { return this.visibility }
     get titleChange$ (): Observable<string> { return this.titleChange.pipe(distinctUntilChanged()) }
-    get progress$ (): Observable<number|null> { return this.progress.pipe(distinctUntilChanged()) }
-    get activity$ (): Observable<boolean> { return this.activity.pipe(debounceTime(500)) }
+    get progress$ (): Observable<TabProgress> { return this.progress.pipe(distinctUntilChanged()) }
+    get activity$ (): Observable<boolean> { return this.activity }
     get destroyed$ (): Observable<void> { return this.destroyed }
     get recoveryStateChangedHint$ (): Observable<void> { return this.recoveryStateChangedHint }
 
-    protected constructor () {
+    protected config: ConfigService
+
+    protected constructor (injector: Injector) {
         super()
+        this.config = injector.get(ConfigService)
         this.focused$.subscribe(() => {
             this.hasFocus = true
         })
         this.blurred$.subscribe(() => {
             this.hasFocus = false
+        })
+        this.subscribeUntilDestroyed(this.progress.pipe(
+            filter(x => x !== null && this.progressClearDelay !== null),
+            debounce(() => timer(this.progressClearDelay!)),
+        ), () => {
+            this.setProgress(null)
         })
     }
 
@@ -92,37 +155,54 @@ export abstract class BaseTabComponent extends BaseComponent {
         }
     }
 
+    get displayTitle (): string {
+        return this.customTitle ? this.customTitle : this.title
+    }
+
+    setCustomTitle (title: string): void {
+        const hadCustomTitle = !!this.customTitle
+        this.customTitle = title
+        if (!hadCustomTitle && title) {
+            this.customTitleVisible = true
+        }
+        this.titleChange.next(this.displayTitle)
+        this.recoveryStateChangedHint.next()
+    }
+
+    setCustomTitleVisible (visible: boolean): void {
+        this.customTitleVisible = visible
+        this.recoveryStateChangedHint.next()
+    }
+
     /**
      * Sets visual progressbar on the tab
      *
-     * @param  {type} progress: value between 0 and 1, or `null` to remove
+     * @param  progress: percentage between 0 and 100, `'indeterminate'`, or `null` to remove
+     * @param  clearAfter: milliseconds without an update after which the progressbar is removed, `null` to keep it
      */
-    setProgress (progress: number|null): void {
+    setProgress (progress: TabProgress, clearAfter: number|null = 5000): void {
+        this.progressClearDelay = clearAfter
         this.progress.next(progress)
-        if (progress) {
-            if (this.progressClearTimeout) {
-                clearTimeout(this.progressClearTimeout)
-            }
-            this.progressClearTimeout = setTimeout(() => {
-                this.setProgress(null)
-            }, 5000) as any
+    }
+
+    /**
+     * Shows the activity marker on the tab header
+     */
+    displayActivity (): void {
+        if (!this.hasActivity) {
+            this.hasActivity = true
+            this.activity.next(true)
         }
     }
 
     /**
-     * Shows the acticity marker on the tab header
-     */
-    displayActivity (): void {
-        this.hasActivity = true
-        this.activity.next(true)
-    }
-
-    /**
-     * Removes the acticity marker from the tab header
+     * Removes the activity marker from the tab header
      */
     clearActivity (): void {
-        this.hasActivity = false
-        this.activity.next(false)
+        if (this.hasActivity) {
+            this.hasActivity = false
+            this.activity.next(false)
+        }
     }
 
     /**
@@ -132,7 +212,7 @@ export abstract class BaseTabComponent extends BaseComponent {
      * @return JSON serializable tab state representation
      *         for your [[TabRecoveryProvider]] to parse
      */
-    async getRecoveryToken (): Promise<RecoveryToken|null> {
+    async getRecoveryToken (options?: GetRecoveryTokenOptions): Promise<RecoveryToken|null> { // eslint-disable-line @typescript-eslint/no-unused-vars
         return null
     }
 
@@ -158,6 +238,11 @@ export abstract class BaseTabComponent extends BaseComponent {
         this.blurred.next()
     }
 
+    /* @hidden */
+    emitVisibility (visibility: boolean): void {
+        this.visibility.next(visibility)
+    }
+
     insertIntoContainer (container: ViewContainerRef): EmbeddedViewRef<any> {
         this.viewContainerEmbeddedRef = container.insert(this.hostView) as EmbeddedViewRef<any>
         this.viewContainer = container
@@ -168,9 +253,20 @@ export abstract class BaseTabComponent extends BaseComponent {
         if (!this.viewContainer || !this.viewContainerEmbeddedRef) {
             return
         }
-        this.viewContainer.detach(this.viewContainer.indexOf(this.viewContainerEmbeddedRef))
+        const viewIndex = this.viewContainer.indexOf(this.viewContainerEmbeddedRef)
+        if (viewIndex !== -1) {
+            this.viewContainer.detach(viewIndex)
+        }
         this.viewContainerEmbeddedRef = undefined
         this.viewContainer = undefined
+    }
+
+    get topmostParent (): BaseTabComponent|null {
+        let parent = this.parent
+        while (parent?.parent) {
+            parent = parent.parent
+        }
+        return parent
     }
 
     /**
@@ -191,7 +287,6 @@ export abstract class BaseTabComponent extends BaseComponent {
             this.destroyed.next()
         }
         this.destroyed.complete()
-        this.hostView.destroy()
     }
 
     /** @hidden */

@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core'
 import { TerminalColorSchemeProvider, TerminalColorScheme } from 'tabby-terminal'
 
-const schemeContents = require.context('../schemes/', false, /.*/)
+const schemeContents = (require as any).context('../schemes/', false, /.*/)
 
 @Injectable()
 export class ColorSchemes extends TerminalColorSchemeProvider {
@@ -9,7 +9,7 @@ export class ColorSchemes extends TerminalColorSchemeProvider {
         const schemes: TerminalColorScheme[] = []
 
         schemeContents.keys().filter(x => !x.startsWith('./')).forEach(schemeFile => {
-            const lines = (schemeContents(schemeFile).default as string).split('\n')
+            const lines = (schemeContents(schemeFile) as string).split('\n')
 
             // process #define variables
             const variables: any = {}

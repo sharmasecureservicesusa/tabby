@@ -1,8 +1,8 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
-import { Component, Inject, Input, HostListener, HostBinding, ViewChildren } from '@angular/core'
+import { Component, Input, HostListener, HostBinding, ViewChildren, ViewChild } from '@angular/core'
 import { trigger, style, animate, transition, state } from '@angular/animations'
-import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { CdkDragDrop, moveItemInArray } from '@angular/cdk/drag-drop'
+import { NgbDropdown, NgbModal } from '@ng-bootstrap/ng-bootstrap'
+import { CdkDragDrop } from '@angular/cdk/drag-drop'
 
 import { HostAppService, Platform } from '../api/hostApp'
 import { HotkeysService } from '../services/hotkeys.service'
@@ -10,75 +10,87 @@ import { Logger, LogService } from '../services/log.service'
 import { ConfigService } from '../services/config.service'
 import { ThemesService } from '../services/themes.service'
 import { UpdaterService } from '../services/updater.service'
+import { CommandService } from '../services/commands.service'
 
 import { BaseTabComponent } from './baseTab.component'
 import { SafeModeModalComponent } from './safeModeModal.component'
 import { TabBodyComponent } from './tabBody.component'
-import { AppService, FileTransfer, HostWindowService, PlatformService, ToolbarButton, ToolbarButtonProvider } from '../api'
+import { SplitTabComponent } from './splitTab.component'
+import { AppService, Command, CommandLocation, FileTransfer, HostWindowService, PlatformService } from '../api'
+
+function makeTabAnimation (dimension: string, size: number) {
+    return [
+        state('in', style({
+            'flex-basis': '{{size}}',
+            [dimension]: '{{size}}',
+        }), {
+            params: { size: `${size}px` },
+        }),
+        transition(':enter', [
+            style({
+                'flex-basis': '1px',
+                [dimension]: '1px',
+            }),
+            animate('250ms ease-out', style({
+                'flex-basis': '{{size}}',
+                [dimension]: '{{size}}',
+            })),
+        ]),
+        transition(':leave', [
+            style({
+                'flex-basis': 'auto',
+                'padding-left': '*',
+                'padding-right': '*',
+                [dimension]: '*',
+            }),
+            animate('250ms ease-in-out', style({
+                'padding-left': 0,
+                'padding-right': 0,
+                [dimension]: '0',
+            })),
+        ]),
+    ]
+}
 
 /** @hidden */
 @Component({
     selector: 'app-root',
-    template: require('./appRoot.component.pug'),
-    styles: [require('./appRoot.component.scss')],
+    templateUrl: './appRoot.component.pug',
+    styleUrls: ['./appRoot.component.scss'],
     animations: [
-        trigger('animateTab', [
-            state('in', style({
-                'flex-basis': '200px',
-                width: '200px',
-            })),
-            transition(':enter', [
-                style({
-                    'flex-basis': '1px',
-                    width: '1px',
-                }),
-                animate('250ms ease-in-out', style({
-                    'flex-basis': '200px',
-                    width: '200px',
-                })),
-            ]),
-            transition(':leave', [
-                style({
-                    'flex-basis': '200px',
-                    width: '200px',
-                }),
-                animate('250ms ease-in-out', style({
-                    'flex-basis': '1px',
-                    width: '1px',
-                })),
-            ]),
-        ]),
+        trigger('animateTab', makeTabAnimation('width', 200)),
     ],
 })
 export class AppRootComponent {
     Platform = Platform
     @Input() ready = false
-    @Input() leftToolbarButtons: ToolbarButton[]
-    @Input() rightToolbarButtons: ToolbarButton[]
+    @Input() leftToolbarButtons: Command[]
+    @Input() rightToolbarButtons: Command[]
     @HostBinding('class.platform-win32') platformClassWindows = process.platform === 'win32'
     @HostBinding('class.platform-darwin') platformClassMacOS = process.platform === 'darwin'
     @HostBinding('class.platform-linux') platformClassLinux = process.platform === 'linux'
     @HostBinding('class.no-tabs') noTabs = true
     @ViewChildren(TabBodyComponent) tabBodies: TabBodyComponent[]
+    @ViewChild('activeTransfersDropdown') activeTransfersDropdown: NgbDropdown
     unsortedTabs: BaseTabComponent[] = []
     updatesAvailable = false
     activeTransfers: FileTransfer[] = []
-    activeTransfersDropdownOpen = false
     private logger: Logger
 
     constructor (
         private hotkeys: HotkeysService,
-        private updater: UpdaterService,
+        private commands: CommandService,
+        public updater: UpdaterService,
         public hostWindow: HostWindowService,
         public hostApp: HostAppService,
         public config: ConfigService,
         public app: AppService,
-        @Inject(ToolbarButtonProvider) private toolbarButtonProviders: ToolbarButtonProvider[],
         platform: PlatformService,
         log: LogService,
         ngbModal: NgbModal,
         _themes: ThemesService,
     ) {
+        // document.querySelector('app-root')?.remove()
         this.logger = log.create('main')
         this.logger.info('v', platform.getAppVersion())
 
@@ -89,31 +101,18 @@ export class AppRootComponent {
                     this.app.selectTab(this.app.tabs[index - 1])
                 }
             }
-            if (this.app.activeTab) {
-                if (hotkey === 'close-tab') {
-                    this.app.closeTab(this.app.activeTab, true)
-                }
-                if (hotkey === 'toggle-last-tab') {
-                    this.app.toggleLastTab()
-                }
-                if (hotkey === 'next-tab') {
-                    this.app.nextTab()
-                }
-                if (hotkey === 'previous-tab') {
-                    this.app.previousTab()
-                }
-                if (hotkey === 'move-tab-left') {
-                    this.app.moveSelectedTabLeft()
-                }
-                if (hotkey === 'move-tab-right') {
-                    this.app.moveSelectedTabRight()
-                }
-                if (hotkey === 'reopen-tab') {
-                    this.app.reopenLastTab()
-                }
+        })
+
+        // Commit any in-progress MRU traversal when the user releases a modifier key.
+        // This mirrors the way Alt+Tab works in desktop window managers: you cycle while
+        // holding the modifier and the selection is confirmed when you let go.
+        this.hotkeys.keyEvent$.subscribe(event => {
+            // keyEvent$ also carries wheel and mouse events
+            if (!(event instanceof KeyboardEvent) || event.type !== 'keyup') {
+                return
             }
-            if (hotkey === 'toggle-fullscreen') {
-                hostWindow.toggleFullscreen()
+            if (['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) {
+                this.app.commitMRUTraversal()
             }
         })
 
@@ -144,12 +143,12 @@ export class AppRootComponent {
 
         platform.fileTransferStarted$.subscribe(transfer => {
             this.activeTransfers.push(transfer)
-            this.activeTransfersDropdownOpen = true
+            this.activeTransfersDropdown.open()
         })
 
-        config.ready$.toPromise().then(() => {
-            this.leftToolbarButtons = this.getToolbarButtons(false)
-            this.rightToolbarButtons = this.getToolbarButtons(true)
+        config.ready$.toPromise().then(async () => {
+            this.leftToolbarButtons = await this.getToolbarButtons(false)
+            this.rightToolbarButtons = await this.getToolbarButtons(true)
 
             setInterval(() => {
                 if (this.config.store.enableAutomaticUpdates) {
@@ -165,6 +164,21 @@ export class AppRootComponent {
         this.config.ready$.toPromise().then(() => {
             this.ready = true
             this.app.emitReady()
+        })
+
+        // While the window is being dragged, suppress the split-pane layout
+        // transition (see splitTab.component.scss). Animating pane geometry on
+        // every resize frame triggers a full-layer repaint that flickers the
+        // terminal; the transition is only wanted for split/close/maximize.
+        let resizeEndTimeout: any = null
+        window.addEventListener('resize', () => {
+            document.body.classList.add('resizing')
+            if (resizeEndTimeout) {
+                clearTimeout(resizeEndTimeout)
+            }
+            resizeEndTimeout = setTimeout(() => {
+                document.body.classList.remove('resizing')
+            }, 200)
         })
     }
 
@@ -182,28 +196,51 @@ export class AppRootComponent {
         return this.config.store.appearance.tabsLocation === 'left' || this.config.store.appearance.tabsLocation === 'right'
     }
 
-    async generateButtonSubmenu (button: ToolbarButton) {
-        if (button.submenu) {
-            button.submenuItems = await button.submenu()
+    get targetTabSize (): any {
+        if (this.hasVerticalTabs()) {
+            return '*'
         }
-    }
-
-    hasIcons (submenuItems: ToolbarButton[]): boolean {
-        return submenuItems.some(x => !!x.icon)
+        return this.config.store.appearance.flexTabs ? '*' : '200px'
     }
 
     onTabsReordered (event: CdkDragDrop<BaseTabComponent[]>) {
-        moveItemInArray(this.app.tabs, event.previousIndex, event.currentIndex)
-        this.app.emitTabsChanged()
+        const tab: BaseTabComponent = event.item.data
+        if (!this.app.tabs.includes(tab)) {
+            if (tab.parent instanceof SplitTabComponent) {
+                tab.parent.removeTab(tab)
+                this.app.wrapAndAddTab(tab)
+            }
+        }
+        this.app.moveTabToIndex(tab, event.currentIndex)
     }
 
-    private getToolbarButtons (aboveZero: boolean): ToolbarButton[] {
-        let buttons: ToolbarButton[] = []
-        this.config.enabledServices(this.toolbarButtonProviders).forEach(provider => {
-            buttons = buttons.concat(provider.provide())
-        })
-        return buttons
-            .filter(button => (button.weight ?? 0) > 0 === aboveZero)
-            .sort((a: ToolbarButton, b: ToolbarButton) => (a.weight ?? 0) - (b.weight ?? 0))
+    onTransfersChange () {
+        if (this.activeTransfers.length === 0) {
+            this.activeTransfersDropdown.close()
+        }
+    }
+
+    @HostBinding('class.vibrant') get isVibrant () {
+        return this.config.store?.appearance.vibrancy
+    }
+
+    private async getToolbarButtons (aboveZero: boolean): Promise<Command[]> {
+        return (await this.commands.getCommands({ tab: this.app.activeTab ?? undefined }))
+            .filter(x => x.locations.includes(aboveZero ? CommandLocation.RightToolbar : CommandLocation.LeftToolbar))
+    }
+
+    toggleMaximize (): void {
+        this.hostWindow.toggleMaximize()
+    }
+
+    protected isTitleBarNeeded (): boolean {
+        return (
+            this.config.store.appearance.frame === 'full'
+            ||
+                this.hostApp.platform !== Platform.macOS
+                && this.config.store.appearance.frame === 'thin'
+                && this.config.store.appearance.tabsLocation !== 'top'
+                && (this.config.store.appearance.tabsLocation !== 'bottom' || this.hostApp.platform === Platform.Windows)
+        )
     }
 }

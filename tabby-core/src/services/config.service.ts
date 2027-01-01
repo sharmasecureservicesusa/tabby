@@ -2,20 +2,26 @@ import deepClone from 'clone-deep'
 import deepEqual from 'deep-equal'
 import { v4 as uuidv4 } from 'uuid'
 import * as yaml from 'js-yaml'
-import { Observable, Subject, AsyncSubject } from 'rxjs'
+import { Observable, Subject, AsyncSubject, lastValueFrom } from 'rxjs'
 import { Injectable, Inject } from '@angular/core'
+import { TranslateService } from '@ngx-translate/core'
 import { ConfigProvider } from '../api/configProvider'
 import { PlatformService } from '../api/platform'
 import { HostAppService } from '../api/hostApp'
 import { Vault, VaultService } from './vault.service'
+import { serializeFunction } from '../utils'
+import { PartialProfileGroup, ProfileGroup } from '../api/profileProvider'
 const deepmerge = require('deepmerge')
 
 // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types
 export const configMerge = (a, b) => deepmerge(a, b, { arrayMerge: (_d, s) => s }) // eslint-disable-line @typescript-eslint/no-var-requires
 
+// eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types
+export const configMergeByDefault = (a, b) => deepmerge(a, b) // eslint-disable-line @typescript-eslint/no-var-requires
+
 const LATEST_VERSION = 1
 
-function isStructuralMember (v) {
+function isStructuralMember (v): v is AnyRec {
     return v instanceof Object && !(v instanceof Array) &&
         Object.keys(v).length > 0 && !v.__nonStructural
 }
@@ -24,15 +30,38 @@ function isNonStructuralObjectMember (v): boolean {
     return v instanceof Object && (v instanceof Array || v.__nonStructural)
 }
 
+// eslint-disable-next-line @typescript-eslint/no-type-alias
+type AnyRec = Record<string, any>
+
+// eslint-disable-next-line @typescript-eslint/no-type-alias
+type IsRecord<T> = T extends object
+    // eslint-disable-next-line @typescript-eslint/ban-types
+    ? (T extends Function ? false : true)
+    : false
+
+// eslint-disable-next-line @typescript-eslint/no-type-alias
+export type ProxifiedConfig<T extends AnyRec> = {
+    [K in keyof T]:
+    IsRecord<T[K]> extends true
+        ? ProxifiedConfig<T[K]>   // structural -> nested proxy
+        : T[K];                        // leaf -> original type
+}
+
+// eslint-disable-next-line @typescript-eslint/no-type-alias
+export type FullyDefined<T> = T extends object
+    ? { [K in keyof T]-?: FullyDefined<T[K]> }
+    : T
+
 /** @hidden */
-export class ConfigProxy {
-    constructor (real: Record<string, any>, defaults: Record<string, any>) {
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
+export class ConfigProxy<T extends AnyRec> {
+    constructor (real: Partial<T>, defaults: T) {
         for (const key in defaults) {
             if (isStructuralMember(defaults[key])) {
                 if (!real[key]) {
-                    real[key] = {}
+                    real[key] = {} as any
                 }
-                const proxy = new ConfigProxy(real[key], defaults[key])
+                const proxy = new ConfigProxy(real[key] as any, defaults[key])
                 Object.defineProperty(
                     this,
                     key,
@@ -40,7 +69,7 @@ export class ConfigProxy {
                         enumerable: true,
                         configurable: false,
                         get: () => proxy,
-                    }
+                    },
                 )
             } else {
                 Object.defineProperty(
@@ -53,12 +82,12 @@ export class ConfigProxy {
                         set: (value) => {
                             this.__setValue(key, value)
                         },
-                    }
+                    },
                 )
             }
         }
 
-        this.__getValue = (key: string) => { // eslint-disable-line @typescript-eslint/unbound-method
+        this.__getValue = (key: keyof T) => { // eslint-disable-line @typescript-eslint/unbound-method
             if (real[key] !== undefined) {
                 return real[key]
             } else {
@@ -72,11 +101,20 @@ export class ConfigProxy {
             }
         }
 
-        this.__getDefault = (key: string) => { // eslint-disable-line @typescript-eslint/unbound-method
+        this.__getDefault = (key: keyof T) => { // eslint-disable-line @typescript-eslint/unbound-method
             return deepClone(defaults[key])
         }
 
-        this.__setValue = (key: string, value: any) => { // eslint-disable-line @typescript-eslint/unbound-method
+        this.__setDefaults = (newDefaults: T) => { // eslint-disable-line @typescript-eslint/unbound-method
+            for (const key in defaults) {
+                if (isStructuralMember(defaults[key]) && isStructuralMember(newDefaults[key])) {
+                    (this as any)[key].__setDefaults(newDefaults[key])
+                }
+            }
+            defaults = newDefaults
+        }
+
+        this.__setValue = (key: keyof T, value: any) => { // eslint-disable-line @typescript-eslint/unbound-method
             if (deepEqual(value, this.__getDefault(key))) {
                 // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
                 delete real[key]
@@ -89,7 +127,7 @@ export class ConfigProxy {
             // Trigger removal of default values
             for (const key in defaults) {
                 if (isStructuralMember(defaults[key])) {
-                    this[key].__cleanup()
+                    (this as any)[key].__cleanup()
                 } else {
                     const v = this.__getValue(key)
                     this.__setValue(key, v)
@@ -99,14 +137,19 @@ export class ConfigProxy {
     }
 
     // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types, @typescript-eslint/no-empty-function
-    __getValue (_key: string): any { }
+    __getValue (_key: keyof T): any { }
     // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types, @typescript-eslint/no-empty-function
-    __setValue (_key: string, _value: any) { }
+    __setValue (_key: keyof T, _value: any) { }
+    // eslint-disable-next-line @typescript-eslint/no-empty-function
+    __setDefaults (_defaults: T): void { }
     // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types, @typescript-eslint/no-empty-function
-    __getDefault (_key: string): any { }
+    __getDefault (_key: keyof T): any { }
     // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types, @typescript-eslint/no-empty-function
     __cleanup () { }
 }
+
+// eslint-disable-next-line @typescript-eslint/no-type-alias, @typescript-eslint/no-redeclare
+// export type ConfigProxy<T extends AnyRec> = ProxifiedConfig<T>
 
 @Injectable({ providedIn: 'root' })
 export class ConfigService {
@@ -136,6 +179,7 @@ export class ConfigService {
         private hostApp: HostAppService,
         private platform: PlatformService,
         private vault: VaultService,
+        private translate: TranslateService,
         @Inject(ConfigProvider) private configProviders: ConfigProvider[],
     ) {
         this.defaults = this.mergeDefaults()
@@ -144,6 +188,7 @@ export class ConfigService {
             this.store.vault = vault.store
             this.save()
         })
+        this.save = serializeFunction(this.save.bind(this))
     }
 
     mergeDefaults (): unknown {
@@ -158,7 +203,7 @@ export class ConfigService {
                 defaults = configMerge(provider.defaults, defaults)
             }
             return defaults
-        }).reduce(configMerge)
+        }).reduce(configMergeByDefault)
     }
 
     getDefaults (): Record<string, any> {
@@ -194,7 +239,7 @@ export class ConfigService {
     }
 
     async save (): Promise<void> {
-        await this.ready$
+        await lastValueFrom(this.ready$)
         if (!this._store) {
             throw new Error('Cannot save an empty store')
         }
@@ -203,14 +248,15 @@ export class ConfigService {
         cleanStore = await this.maybeEncryptConfig(cleanStore)
         await this.platform.saveConfig(yaml.dump(cleanStore))
         this.emitChange()
-        this.hostApp.broadcastConfigChange(JSON.parse(JSON.stringify(this.store)))
     }
 
     /**
      * Reads config YAML as string
      */
     readRaw (): string {
-        return yaml.dump(this._store)
+        // Scrub undefined values
+        const cleanStore = JSON.parse(JSON.stringify(this._store))
+        return yaml.dump(cleanStore)
     }
 
     /**
@@ -233,11 +279,13 @@ export class ConfigService {
      *
      * @typeparam T Base provider type
      */
-    enabledServices<T extends object> (services: T[]): T[] { // eslint-disable-line @typescript-eslint/ban-types
+    enabledServices<T extends object> (services: T[]|undefined): T[] { // eslint-disable-line @typescript-eslint/ban-types
+        if (!services) {
+            return []
+        }
         if (!this.servicesCache) {
             this.servicesCache = {}
-            const ngModule = window['rootModule'].ɵinj
-            for (const imp of ngModule.imports) {
+            for (const imp of window['pluginModules']) {
                 const module = imp.ngModule || imp
                 if (module.ɵinj?.providers) {
                     this.servicesCache[module.pluginName] = module.ɵinj.providers.map(provider => {
@@ -249,7 +297,9 @@ export class ConfigService {
         return services.filter(service => {
             for (const pluginName in this.servicesCache) {
                 if (this.servicesCache[pluginName].includes(service.constructor)) {
+                    const id = `${pluginName}:${service.constructor.name}`
                     return !this.store?.pluginBlacklist?.includes(pluginName)
+                        && !this.store?.providerBlacklist?.includes(id)
                 }
             }
             return true
@@ -268,10 +318,11 @@ export class ConfigService {
     }
 
     private emitChange (): void {
-        this.changed.next()
         this.vault.setStore(this.store.vault)
+        this.changed.next()
     }
 
+    // eslint-disable-next-line max-statements
     private migrate (config) {
         config.version ??= 0
         if (config.version < 1) {
@@ -344,6 +395,74 @@ export class ConfigService {
             delete window.localStorage.lastSerialConnection
             config.version = 3
         }
+        if (config.version < 4) {
+            for (const p of config.profiles ?? []) {
+                if (!p.id) {
+                    p.id = `${p.type}:custom:${uuidv4()}`
+                }
+            }
+            config.version = 4
+        }
+        if (config.version < 5) {
+            const groups: PartialProfileGroup<ProfileGroup>[] = []
+            for (const p of config.profiles ?? []) {
+                if (!(p.group ?? '').trim()) {
+                    continue
+                }
+
+                let group = groups.find(x => x.name === p.group)
+                if (!group) {
+                    group = {
+                        id: `${uuidv4()}`,
+                        name: `${p.group}`,
+                    }
+                    groups.push(group)
+                }
+                p.group = group.id
+            }
+
+            const profileGroupCollapsed = JSON.parse(window.localStorage.profileGroupCollapsed ?? '{}')
+            for (const g of groups) {
+                if (profileGroupCollapsed[g.name]) {
+                    const collapsed = profileGroupCollapsed[g.name]
+                    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+                    delete profileGroupCollapsed[g.name]
+                    profileGroupCollapsed[g.id] = collapsed
+                }
+            }
+            window.localStorage.profileGroupCollapsed = JSON.stringify(profileGroupCollapsed)
+
+            config.groups = groups
+            config.version = 5
+        }
+        if (config.version < 6) {
+            if (config.ssh?.clearServiceMessagesOnConnect === false) {
+                config.profileDefaults ??= {}
+                config.profileDefaults.ssh ??= {}
+                config.profileDefaults.ssh.clearServiceMessagesOnConnect = false
+                delete config.ssh?.clearServiceMessagesOnConnect
+            }
+            config.version = 6
+        }
+        if (config.version < 7) {
+            if (!config.configSync?.host || config.configSync?.host === 'https://api.tabby.sh') {
+                config.configSync ??= {}
+                delete config.configSync.host
+                delete config.configSync.token
+            }
+            config.version = 7
+        }
+        if (config.version < 8) {
+            if (config.profileDefaults?.ssh?.options?.algorithms?.compression) {
+                config.profileDefaults.ssh.options.algorithms.compression = ['none']
+            }
+            for (const p of config.profiles ?? []) {
+                if (p.options?.algorithms?.compression) {
+                    p.options.algorithms.compression = ['none']
+                }
+            }
+            config.version = 8
+        }
     }
 
     private async maybeDecryptConfig (store) {
@@ -358,27 +477,54 @@ export class ConfigService {
                 decryptedVault = await this.vault.decrypt(store.vault, passphrase)
                 break
             } catch (e) {
+                if (e.toString().includes('Vault unlock cancelled')) {
+                    const cancelResult = await this.platform.showMessageBox({
+                        type: 'warning',
+                        message: this.translate.instant('Vault is locked'),
+                        detail: this.translate.instant('The vault must be unlocked to load your configuration.'),
+                        buttons: [
+                            this.translate.instant('Try again'),
+                            this.translate.instant('Quit'),
+                        ],
+                        defaultId: 0,
+                        cancelId: 1,
+                    })
+                    if (cancelResult.response === 1) {
+                        this.platform.quit()
+                        throw e
+                    }
+                    continue
+                }
                 let result = await this.platform.showMessageBox({
                     type: 'error',
-                    message: 'Could not decrypt config',
+                    message: this.translate.instant('Could not decrypt config'),
                     detail: e.toString(),
-                    buttons: ['Try again', 'Erase config', 'Quit'],
+                    buttons: [
+                        this.translate.instant('Try again'),
+                        this.translate.instant('Erase config'),
+                        this.translate.instant('Quit'),
+                    ],
                     defaultId: 0,
                 })
                 if (result.response === 2) {
                     this.platform.quit()
+                    throw e
                 }
                 if (result.response === 1) {
                     result = await this.platform.showMessageBox({
                         type: 'warning',
-                        message: 'Are you sure?',
+                        message: this.translate.instant('Are you sure?'),
                         detail: e.toString(),
-                        buttons: ['Erase config', 'Quit'],
+                        buttons: [
+                            this.translate.instant('Erase config'),
+                            this.translate.instant('Quit'),
+                        ],
                         defaultId: 1,
                         cancelId: 1,
                     })
                     if (result.response === 1) {
                         this.platform.quit()
+                        throw e
                     }
                     return {}
                 }

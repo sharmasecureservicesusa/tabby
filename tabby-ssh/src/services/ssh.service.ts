@@ -1,180 +1,122 @@
-import colors from 'ansi-colors'
-import * as shellQuote from 'shell-quote'
-import { Duplex } from 'stream'
-import { Injectable, NgZone } from '@angular/core'
-import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { Client } from 'ssh2'
-import { spawn } from 'child_process'
-import { ChildProcess } from 'node:child_process'
-import { Subject, Observable } from 'rxjs'
-import { Logger, LogService, ConfigService, NotificationsService, HostAppService, Platform, PlatformService, PromptModalComponent } from 'tabby-core'
+import * as fs from 'fs/promises'
+import * as crypto from 'crypto'
+import * as tmp from 'tmp-promise'
+import { Injectable } from '@angular/core'
+import { ConfigService, FileProvidersService, HostAppService, Platform, PlatformService } from 'tabby-core'
 import { SSHSession } from '../session/ssh'
-import { ForwardedPort } from '../session/forwards'
-import { ALGORITHM_BLACKLIST, SSHAlgorithmType, SSHProfile } from '../api'
+import { SSHProfile } from '../api'
 import { PasswordStorageService } from './passwordStorage.service'
 
 @Injectable({ providedIn: 'root' })
 export class SSHService {
-    private logger: Logger
     private detectedWinSCPPath: string | null
 
     private constructor (
-        log: LogService,
-        private zone: NgZone,
-        private ngbModal: NgbModal,
         private passwordStorage: PasswordStorageService,
-        private notifications: NotificationsService,
         private config: ConfigService,
         hostApp: HostAppService,
         private platform: PlatformService,
+        private fileProviders: FileProvidersService,
     ) {
-        this.logger = log.create('ssh')
         if (hostApp.platform === Platform.Windows) {
             this.detectedWinSCPPath = platform.getWinSCPPath()
         }
-    }
-
-    async connectSession (session: SSHSession): Promise<void> {
-        const log = (s: any) => session.emitServiceMessage(s)
-
-        const ssh = new Client()
-        session.ssh = ssh
-        await session.init()
-
-        let connected = false
-        const algorithms = {}
-        for (const key of Object.values(SSHAlgorithmType)) {
-            algorithms[key] = session.profile.options.algorithms![key].filter(x => !ALGORITHM_BLACKLIST.includes(x))
-        }
-
-        const resultPromise: Promise<void> = new Promise(async (resolve, reject) => {
-            ssh.on('ready', () => {
-                connected = true
-                if (session.savedPassword) {
-                    this.passwordStorage.savePassword(session.profile, session.savedPassword)
-                }
-
-                for (const fw of session.profile.options.forwardedPorts ?? []) {
-                    session.addPortForward(Object.assign(new ForwardedPort(), fw))
-                }
-
-                this.zone.run(resolve)
-            })
-            ssh.on('handshake', negotiated => {
-                this.logger.info('Handshake complete:', negotiated)
-            })
-            ssh.on('error', error => {
-                if (error.message === 'All configured authentication methods failed') {
-                    this.passwordStorage.deletePassword(session.profile)
-                }
-                this.zone.run(() => {
-                    if (connected) {
-                        // eslint-disable-next-line @typescript-eslint/no-base-to-string
-                        this.notifications.error(error.toString())
-                    } else {
-                        reject(error)
-                    }
-                })
-            })
-            ssh.on('close', () => {
-                if (session.open) {
-                    session.destroy()
-                }
-            })
-
-            ssh.on('keyboard-interactive', (name, instructions, instructionsLang, prompts, finish) => this.zone.run(async () => {
-                log(colors.bgBlackBright(' ') + ` Keyboard-interactive auth requested: ${name}`)
-                this.logger.info('Keyboard-interactive auth:', name, instructions, instructionsLang)
-                const results: string[] = []
-                for (const prompt of prompts) {
-                    const modal = this.ngbModal.open(PromptModalComponent)
-                    modal.componentInstance.prompt = prompt.prompt
-                    modal.componentInstance.password = !prompt.echo
-
-                    try {
-                        const result = await modal.result
-                        results.push(result ? result.value : '')
-                    } catch {
-                        results.push('')
-                    }
-                }
-                finish(results)
-            }))
-
-            ssh.on('greeting', greeting => {
-                if (!session.profile.options.skipBanner) {
-                    log('Greeting: ' + greeting)
-                }
-            })
-
-            ssh.on('banner', banner => {
-                if (!session.profile.options.skipBanner) {
-                    log(banner)
-                }
-            })
-        })
-
-        try {
-            if (session.profile.options.proxyCommand) {
-                session.emitServiceMessage(colors.bgBlue.black(' Proxy command ') + ` Using ${session.profile.options.proxyCommand}`)
-                session.proxyCommandStream = new ProxyCommandStream(session.profile.options.proxyCommand)
-
-                session.proxyCommandStream.on('error', err => {
-                    session.emitServiceMessage(colors.bgRed.black(' X ') + ` ${err.message}`)
-                    session.destroy()
-                })
-
-                session.proxyCommandStream.output$.subscribe((message: string) => {
-                    session.emitServiceMessage(colors.bgBlue.black(' Proxy command ') + ' ' + message.trim())
-                })
-
-                await session.proxyCommandStream.start()
-            }
-
-            ssh.connect({
-                host: session.profile.options.host.trim(),
-                port: session.profile.options.port ?? 22,
-                sock: session.proxyCommandStream ?? session.jumpStream,
-                username: session.profile.options.user,
-                tryKeyboard: true,
-                agent: session.agentPath,
-                agentForward: session.profile.options.agentForward && !!session.agentPath,
-                keepaliveInterval: session.profile.options.keepaliveInterval ?? 15000,
-                keepaliveCountMax: session.profile.options.keepaliveCountMax,
-                readyTimeout: session.profile.options.readyTimeout,
-                hostVerifier: (digest: string) => {
-                    log('Host key fingerprint:')
-                    log(colors.white.bgBlack(' SHA256 ') + colors.bgBlackBright(' ' + digest + ' '))
-                    return true
-                },
-                hostHash: 'sha256' as any,
-                algorithms,
-                authHandler: (methodsLeft, partialSuccess, callback) => {
-                    this.zone.run(async () => {
-                        callback(await session.handleAuth(methodsLeft))
-                    })
-                },
-            })
-        } catch (e) {
-            this.notifications.error(e.message)
-            throw e
-        }
-
-        return resultPromise
     }
 
     getWinSCPPath (): string|undefined {
         return this.detectedWinSCPPath ?? this.config.store.ssh.winSCPPath
     }
 
-    async getWinSCPURI (profile: SSHProfile, cwd?: string): Promise<string> {
-        let uri = `scp://${profile.options.user}`
-        const password = await this.passwordStorage.loadPassword(profile)
-        if (password) {
+    async generateWinSCPXTunnelURI (jumpHostProfile: SSHProfile|null): Promise<{ uri: string|null, privateKeyFile?: tmp.FileResult|null }> {
+        let uri = ''
+        let tmpFile: tmp.FileResult|null = null
+        if (jumpHostProfile) {
+            uri += ';x-tunnel=1'
+            const jumpHostname = jumpHostProfile.options.host
+            uri += `;x-tunnelhostname=${jumpHostname}`
+            const jumpPort = jumpHostProfile.options.port ?? 22
+            uri += `;x-tunnelportnumber=${jumpPort}`
+            const jumpUsername = jumpHostProfile.options.user
+            uri += `;x-tunnelusername=${jumpUsername}`
+            if (jumpHostProfile.options.auth === 'password') {
+                const jumpPassword = await this.passwordStorage.loadPassword(jumpHostProfile, jumpUsername)
+                if (jumpPassword != null) {
+                    uri += `;x-tunnelpasswordplain=${encodeURIComponent(jumpPassword)}`
+                }
+            }
+            if (jumpHostProfile.options.auth === 'publicKey' && jumpHostProfile.options.privateKeys.length > 0) {
+                const privateKeyPairs = await this.convertPrivateKeyFileToPuTTYFormat(jumpHostProfile)
+                tmpFile = privateKeyPairs.privateKeyFile
+                if (tmpFile) {
+                    uri += `;x-tunnelpublickeyfile=${encodeURIComponent(tmpFile.path)}`
+                }
+                if (privateKeyPairs.passphrase != null) {
+                    uri += `;x-tunnelpassphraseplain=${encodeURIComponent(privateKeyPairs.passphrase)}`
+                }
+            }
+        }
+        return { uri: uri, privateKeyFile: tmpFile?? null }
+    }
+
+    async getWinSCPURI (profile: SSHProfile, cwd?: string, username?: string): Promise<{ uri: string, privateKeyFile?: tmp.FileResult|null }> {
+        let uri = `scp://${username ?? profile.options.user}`
+        const password = await this.passwordStorage.loadPassword(profile, username)
+        if (password != null) {
             uri += ':' + encodeURIComponent(password)
         }
-        uri += `@${profile.options.host}:${profile.options.port}${cwd ?? '/'}`
-        return uri
+        let tmpFile: tmp.FileResult|null = null
+        if (profile.options.jumpHost) {
+            const jumpHostProfile = this.config.store.profiles.find(x => x.id === profile.options.jumpHost) ?? null
+            const xTunnelParams = await this.generateWinSCPXTunnelURI(jumpHostProfile)
+            uri += xTunnelParams.uri ?? ''
+            tmpFile = xTunnelParams.privateKeyFile ?? null
+        }
+        if (profile.options.host.includes(':')) {
+            uri += `@[${profile.options.host}]:${profile.options.port}${cwd ?? '/'}`
+        }else {
+            uri += `@${profile.options.host}:${profile.options.port}${cwd ?? '/'}`
+        }
+        return { uri, privateKeyFile: tmpFile?? null }
+    }
+
+    async convertPrivateKeyFileToPuTTYFormat (profile: SSHProfile): Promise<{ passphrase: string|null, privateKeyFile: tmp.FileResult|null }> {
+        if (profile.options.privateKeys.length === 0) {
+            throw new Error('No private keys in profile')
+        }
+        const path = this.getWinSCPPath()
+        if (!path) {
+            throw new Error('WinSCP not found')
+        }
+        let tmpPrivateKeyFile: tmp.FileResult|null = null
+        let passphrase: string|null = null
+        const tmpFile: tmp.FileResult = await tmp.file()
+        for (const pk of profile.options.privateKeys) {
+            let privateKeyContent: string|null = null
+            const buffer = await this.fileProviders.retrieveFile(pk)
+            privateKeyContent = buffer.toString()
+            await fs.writeFile(tmpFile.path, privateKeyContent)
+            const keyHash = crypto.createHash('sha512').update(privateKeyContent).digest('hex')
+            const savedPassphrase = await this.passwordStorage.loadPrivateKeyPassword(keyHash)
+            // WinSCP's /keygen refuses PPK input with nothing to change ("No action specified"), so use PuTTY keys as-is
+            if (privateKeyContent.trimStart().startsWith('PuTTY-User-Key-File-')) {
+                tmpPrivateKeyFile = tmpFile
+                passphrase = savedPassphrase
+                break
+            }
+            // need to pass an default passphrase, otherwise it might get stuck at the passphrase input
+            const curPassphrase = savedPassphrase ?? 'tabby'
+            const winSCPcom = path.slice(0, -3) + 'com'
+            try {
+                await this.platform.exec(winSCPcom, ['/keygen', tmpFile.path, '-o', tmpFile.path, '--old-passphrase', curPassphrase])
+            } catch (error) {
+                console.warn('Could not convert private key ', error)
+                continue
+            }
+            tmpPrivateKeyFile = tmpFile
+            passphrase = curPassphrase
+            break
+        }
+        return { passphrase, privateKeyFile: tmpPrivateKeyFile }
     }
 
     async launchWinSCP (session: SSHSession): Promise<void> {
@@ -182,61 +124,26 @@ export class SSHService {
         if (!path) {
             return
         }
-        const args = [await this.getWinSCPURI(session.profile)]
-        if (session.activePrivateKey) {
-            args.push('/privatekey')
-            args.push(session.activePrivateKey)
+        const winscpParms = await this.getWinSCPURI(session.profile, undefined, session.authUsername ?? undefined)
+        const args = [winscpParms.uri]
+
+        let tmpFile: tmp.FileResult|null = null
+        try {
+            if (session.activePrivateKey && session.profile.options.privateKeys.length > 0) {
+                const profile = session.profile
+                const privateKeyPairs = await this.convertPrivateKeyFileToPuTTYFormat(profile)
+                tmpFile = privateKeyPairs.privateKeyFile
+                if (tmpFile) {
+                    args.push(`/privatekey=${tmpFile.path}`)
+                }
+                if (privateKeyPairs.passphrase != null) {
+                    args.push(`/passphrase=${privateKeyPairs.passphrase}`)
+                }
+            }
+            await this.platform.exec(path, args)
+        } finally {
+            tmpFile?.cleanup()
+            winscpParms.privateKeyFile?.cleanup()
         }
-        this.platform.exec(path, args)
-    }
-}
-
-export class ProxyCommandStream extends Duplex {
-    private process: ChildProcess
-
-    get output$ (): Observable<string> { return this.output }
-    private output = new Subject<string>()
-
-    constructor (private command: string) {
-        super({
-            allowHalfOpen: false,
-        })
-    }
-
-    async start (): Promise<void> {
-        const argv = shellQuote.parse(this.command)
-        this.process = spawn(argv[0], argv.slice(1), {
-            windowsHide: true,
-            stdio: ['pipe', 'pipe', 'ignore'],
-        })
-        this.process.on('error', error => {
-            this.destroy(new Error(`Proxy command has failed to start: ${error.message}`))
-        })
-        this.process.on('exit', code => {
-            this.destroy(new Error(`Proxy command has exited with code ${code}`))
-        })
-        this.process.stdout?.on('data', data => {
-            this.push(data)
-        })
-        this.process.stdout?.on('error', (err) => {
-            this.destroy(err)
-        })
-        this.process.stderr?.on('data', data => {
-            this.output.next(data.toString())
-        })
-    }
-
-    _read (size: number): void {
-        this.process.stdout?.read(size)
-    }
-
-    _write (chunk: Buffer, _encoding: string, callback: (error?: Error | null) => void): void {
-        this.process.stdin?.write(chunk, callback)
-    }
-
-    _destroy (error: Error|null, callback: (error: Error|null) => void): void {
-        this.process.kill()
-        this.output.complete()
-        callback(error)
     }
 }

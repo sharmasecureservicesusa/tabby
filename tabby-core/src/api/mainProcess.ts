@@ -11,12 +11,13 @@ export interface PluginInfo {
     homepage?: string
     path?: string
     info?: any
+    searchScore?: number
 }
 
 export interface BootstrapData {
     config: Record<string, any>
     executable: string
-    isFirstWindow: boolean
+    isMainWindow: boolean
     windowID: number
     installedPlugins: PluginInfo[]
     userPluginsPath: string

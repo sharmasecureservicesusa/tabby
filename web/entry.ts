@@ -27,6 +27,9 @@ window['bootstrapTabby'] = async function bootstrap (options: BootstrapOptions):
 
     const pluginModules = []
     for (const packageModule of options.packageModules) {
+        if (!packageModule.default) {
+            continue
+        }
         const pluginModule = packageModule.default.forRoot ? packageModule.default.forRoot() : packageModule.default
         pluginModule.pluginName = packageModule.pluginName
         pluginModule.bootstrap = packageModule.bootstrap
@@ -36,6 +39,11 @@ window['bootstrapTabby'] = async function bootstrap (options: BootstrapOptions):
     if (!options.debugMode) {
         enableProdMode()
     }
+
+    // config.service.ts iterates window.pluginModules to discover the providers
+    // contributed by every plugin (used by ThemesService and friends), so it has
+    // to be exposed globally, not just passed to getRootModule().
+    window['pluginModules'] = pluginModules
 
     const module = getRootModule(pluginModules)
     window['rootModule'] = module

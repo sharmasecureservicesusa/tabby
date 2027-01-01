@@ -1,38 +1,29 @@
 import { Injectable } from '@angular/core'
-import SerialPort from 'serialport'
-import { PartialProfile, ProfilesService } from 'tabby-core'
-import { SerialPortInfo, SerialProfile } from '../api'
-import { SerialTabComponent } from '../components/serialTab.component'
+import WSABinding from 'serialport-binding-webserialapi'
+import AbstractBinding from '@serialport/binding-abstract'
+import { autoDetect } from '@serialport/bindings-cpp'
+import { HostAppService, Platform } from 'tabby-core'
+import { SerialPortInfo } from '../api'
 
 @Injectable({ providedIn: 'root' })
 export class SerialService {
     private constructor (
-        private profilesService: ProfilesService,
+        private hostApp: HostAppService,
     ) { }
 
-    async listPorts (): Promise<SerialPortInfo[]> {
-        return (await SerialPort.list()).map(x => ({
-            name: x.path,
-            description: x.manufacturer || x.serialNumber ? `${x.manufacturer || ''} ${x.serialNumber || ''}` : undefined,
-        }))
+    detectBinding (): typeof AbstractBinding {
+        return this.hostApp.platform === Platform.Web ? WSABinding : autoDetect()
     }
 
-    quickConnect (query: string): Promise<SerialTabComponent|null> {
-        let path = query
-        let baudrate = 115200
-        if (query.includes('@')) {
-            baudrate = parseInt(path.split('@')[1])
-            path = path.split('@')[0]
+    async listPorts (): Promise<SerialPortInfo[]> {
+        try {
+            return (await this.detectBinding().list()).map(x => ({
+                name: x.path,
+                description: `${x.manufacturer ?? ''} ${x.serialNumber ?? ''}`.trim() || undefined,
+            }))
+        } catch (err) {
+            console.error('Failed to list serial ports', err)
+            return []
         }
-        const profile: PartialProfile<SerialProfile> = {
-            name: query,
-            type: 'serial',
-            options: {
-                port: path,
-                baudrate: baudrate,
-            },
-        }
-        window.localStorage.lastSerialConnection = JSON.stringify(profile)
-        return this.profilesService.openNewTabForProfile(profile) as Promise<SerialTabComponent|null>
     }
 }

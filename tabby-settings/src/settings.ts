@@ -5,14 +5,16 @@ import { WindowSettingsTabComponent } from './components/windowSettingsTab.compo
 import { VaultSettingsTabComponent } from './components/vaultSettingsTab.component'
 import { ConfigSyncSettingsTabComponent } from './components/configSyncSettingsTab.component'
 import { ProfilesSettingsTabComponent } from './components/profilesSettingsTab.component'
-import { ConfigSyncService } from './services/configSync.service'
+import { TranslateService } from 'tabby-core'
 
 /** @hidden */
 @Injectable()
 export class HotkeySettingsTabProvider extends SettingsTabProvider {
     id = 'hotkeys'
     icon = 'keyboard'
-    title = 'Hotkeys'
+    title = this.translate.instant('Hotkeys')
+
+    constructor (private translate: TranslateService) { super() }
 
     getComponentType (): any {
         return HotkeySettingsTabComponent
@@ -25,7 +27,9 @@ export class HotkeySettingsTabProvider extends SettingsTabProvider {
 export class WindowSettingsTabProvider extends SettingsTabProvider {
     id = 'window'
     icon = 'window-maximize'
-    title = 'Window'
+    title = this.translate.instant('Window')
+
+    constructor (private translate: TranslateService) { super() }
 
     getComponentType (): any {
         return WindowSettingsTabComponent
@@ -51,7 +55,10 @@ export class VaultSettingsTabProvider extends SettingsTabProvider {
 export class ProfilesSettingsTabProvider extends SettingsTabProvider {
     id = 'profiles'
     icon = 'window-restore'
-    title = 'Profiles'
+    title = this.translate.instant('Profiles & connections')
+    prioritized = true
+
+    constructor (private translate: TranslateService) { super() }
 
     getComponentType (): any {
         return ProfilesSettingsTabComponent
@@ -63,16 +70,11 @@ export class ProfilesSettingsTabProvider extends SettingsTabProvider {
 export class ConfigSyncSettingsTabProvider extends SettingsTabProvider {
     id = 'config-sync'
     icon = 'cloud'
-    title = 'Config sync'
+    title = this.translate.instant('Config sync')
 
-    constructor (
-        private configSync: ConfigSyncService,
-    ) { super() }
+    constructor (private translate: TranslateService) { super() }
 
     getComponentType (): any {
-        if (!this.configSync.isAvailable()) {
-            return null
-        }
         return ConfigSyncSettingsTabComponent
     }
 }

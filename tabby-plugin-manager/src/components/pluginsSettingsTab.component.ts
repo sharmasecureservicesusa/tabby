@@ -1,34 +1,44 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
-import { BehaviorSubject, Observable, debounceTime, distinctUntilChanged, first, tap, flatMap, map } from 'rxjs'
+import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
+import { BehaviorSubject, Observable, debounceTime, distinctUntilChanged, first, finalize, switchMap, map } from 'rxjs'
 import semverGt from 'semver/functions/gt'
 
-import { Component, Input } from '@angular/core'
+import { Component, HostBinding, Input } from '@angular/core'
 import { ConfigService, PlatformService, PluginInfo } from 'tabby-core'
 import { PluginManagerService } from '../services/pluginManager.service'
 
 enum BusyState { Installing = 'Installing', Uninstalling = 'Uninstalling' }
 
-const FORCE_ENABLE = ['tabby-core', 'tabby-settings', 'tabby-electron', 'tabby-web']
+const FORCE_ENABLE = ['tabby-core', 'tabby-settings', 'tabby-electron', 'tabby-web', 'tabby-plugin-manager']
+
+_('Search plugins')
 
 /** @hidden */
 @Component({
-    template: require('./pluginsSettingsTab.component.pug'),
-    styles: [require('./pluginsSettingsTab.component.scss')],
+    templateUrl: './pluginsSettingsTab.component.pug',
+    styleUrls: ['./pluginsSettingsTab.component.scss'],
 })
 export class PluginsSettingsTabComponent {
     BusyState = BusyState
     @Input() availablePlugins$: Observable<PluginInfo[]>
     @Input() availablePluginsQuery$ = new BehaviorSubject<string>('')
     @Input() availablePluginsReady = false
+    @Input() installedPluginsQuery$ = new BehaviorSubject<string>('')
     @Input() knownUpgrades: Record<string, PluginInfo|null> = {}
     @Input() busy = new Map<string, BusyState>()
     @Input() erroredPlugin: string
     @Input() errorMessage: string
 
+    @HostBinding('class.content-box') true
+
+    installedPlugins$: PluginInfo[] = []
+    installedFilter = ''
+    availableFilter = ''
+
     constructor (
         private config: ConfigService,
         private platform: PlatformService,
-        public pluginManager: PluginManagerService
+        public pluginManager: PluginManagerService,
     ) {
     }
 
@@ -38,12 +48,12 @@ export class PluginsSettingsTabComponent {
             .pipe(
                 debounceTime(200),
                 distinctUntilChanged(),
-                flatMap(query => {
+                switchMap(query => {
                     this.availablePluginsReady = false
-                    return this.pluginManager.listAvailable(query).pipe(tap(() => {
+                    return this.pluginManager.listAvailable(query).pipe(finalize(() => {
                         this.availablePluginsReady = true
                     }))
-                })
+                }),
             )
         this.availablePlugins$.pipe(first(), map((plugins: PluginInfo[]) => {
             plugins.sort((a, b) => a.name > b.name ? 1 : -1)
@@ -53,6 +63,18 @@ export class PluginsSettingsTabComponent {
                 this.knownUpgrades[plugin.name] = available.find(x => x.name === plugin.name && semverGt(x.version, plugin.version)) ?? null
             }
         })
+
+        this.installedPluginsQuery$
+            .asObservable()
+            .pipe(
+                debounceTime(200),
+                distinctUntilChanged(),
+                switchMap(query => {
+                    return this.pluginManager.listInstalled(query)
+                }),
+            ).subscribe(plugin => {
+                this.installedPlugins$ = plugin
+            })
     }
 
     openPluginsFolder (): void {
@@ -61,6 +83,10 @@ export class PluginsSettingsTabComponent {
 
     searchAvailable (query: string) {
         this.availablePluginsQuery$.next(query)
+    }
+
+    searchInstalled (query: string) {
+        this.installedPluginsQuery$.next(query)
     }
 
     isAlreadyInstalled (plugin: PluginInfo): boolean {
@@ -74,6 +100,7 @@ export class PluginsSettingsTabComponent {
             this.busy.delete(plugin.name)
             this.config.requestRestart()
         } catch (err) {
+            console.error('Error installing plugin', plugin.name, err)
             this.erroredPlugin = plugin.name
             this.errorMessage = err
             this.busy.delete(plugin.name)
@@ -88,6 +115,7 @@ export class PluginsSettingsTabComponent {
             this.busy.delete(plugin.name)
             this.config.requestRestart()
         } catch (err) {
+            console.error('Error uninstalling plugin', plugin.name, err)
             this.erroredPlugin = plugin.name
             this.errorMessage = err
             this.busy.delete(plugin.name)
@@ -96,11 +124,16 @@ export class PluginsSettingsTabComponent {
     }
 
     async upgradePlugin (plugin: PluginInfo): Promise<void> {
-        return this.installPlugin(this.knownUpgrades[plugin.name]!)
+        await this.installPlugin(this.knownUpgrades[plugin.name]!)
+        this.knownUpgrades[plugin.name] = null
     }
 
     showPluginInfo (plugin: PluginInfo) {
         this.platform.openExternal('https://www.npmjs.com/package/' + plugin.packageName)
+    }
+
+    showPluginHomepage (plugin: PluginInfo) {
+        this.platform.openExternal(plugin.homepage ?? '')
     }
 
     isPluginEnabled (plugin: PluginInfo) {

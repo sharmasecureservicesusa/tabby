@@ -1,14 +1,15 @@
 :host {
     display: flex;
-    flex-direction: column;;
-
-    > * {
-    }
+    flex-direction: column;
 
     > .header {
         padding: 5px 15px 0 20px;
         display: flex;
         align-items: center;
+        flex: none;
+    }
+
+    > .filter-bar {
         flex: none;
     }
 
@@ -32,6 +33,12 @@
         font-weight: bold;
     }
 
+    .list-group-item-action {
+        &:hover {
+            background: rgba(white, .05);
+        }
+    }
+
     .mode, .size, .date {
         font-family: monospace;
         opacity: .5;
@@ -49,6 +56,6 @@
     }
 }
 
-.btn-close svg {
+.btn-link svg {
     width: 12px;
 }
